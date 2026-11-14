@@ -1,0 +1,26 @@
+# Интервал пересчёта видимых серверу предметов (в тиках).
+# 20 тиков = примерно 1 секунда.
+scan-interval-ticks: 20
+
+# Предметы без служебного PDC-тега считаются унаследованными и никогда не удаляются.
+# Новые предметы, созданные через поддерживаемые события крафта/Creative, помечаются;
+# если они приводят к превышению, удаляется только помеченное количество.
+items:
+  mace:
+    enabled: true
+    material: MACE
+    limit: 6
+  netherite_ingot:
+    enabled: false
+    material: NETHERITE_INGOT
+    limit: 32
+
+messages:
+  prefix: "&8[&6LegendItems&8] "
+  limit-reached: "&cГлобальный лимит предмета &f%item% &cисчерпан (&f%limit%&c)."
+  reloaded: "&aКонфигурация перезагружена."
+  status-header: "&6Текущие глобальные лимиты:"
+  status-entry: "&e%item%&7: &f%current%&7/&f%limit%"
+  no-permission: "&cНедостаточно прав."
+  usage: "&cИспользование: /ligl <reload|status|reconcile>"
+  db-error: "&cОшибка сохранения статистики. Подробности в консоли."
