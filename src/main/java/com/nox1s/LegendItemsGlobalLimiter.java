@@ -1,166 +1,165 @@
 package com.nox1s;
 
-import com.nox1s.limiter.ItemScanner;
-import com.nox1s.limiter.LimitConfig;
-import com.nox1s.limiter.LimitRule;
-import com.nox1s.listener.LimitListener;
-import com.nox1s.storage.SqliteStorage;
-import org.bukkit.ChatColor;
+import com.nox1s.api.LegendLimiterApi;
+import com.nox1s.command.LiglCommand;
+import com.nox1s.config.LimiterSettings;
+import com.nox1s.config.MessageService;
+import com.nox1s.listener.ItemCreationListener;
+import com.nox1s.listener.ItemLifecycleListener;
+import com.nox1s.model.AcquisitionSource;
+import com.nox1s.model.MaterialQuotaView;
+import com.nox1s.scanner.WorldScanEngine;
+import com.nox1s.service.GlobalLimitManager;
+import com.nox1s.storage.LedgerStorage;
+import com.nox1s.tag.ItemTagHandler;
 import org.bukkit.Material;
-import org.bukkit.NamespacedKey;
+import org.bukkit.command.PluginCommand;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.meta.ItemMeta;
-import org.bukkit.persistence.PersistentDataType;
-import org.bukkit.command.Command;
-import org.bukkit.command.CommandSender;
+import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitTask;
 
-import java.util.Collections;
-import java.util.EnumMap;
-import java.util.Map;
+import java.io.File;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 
-public final class LegendItemsGlobalLimiter extends JavaPlugin {
-    private final ItemScanner scanner = new ItemScanner();
-    private final Map<Material, Long> observedCounts = new EnumMap<>(Material.class);
+public final class LegendItemsGlobalLimiter extends JavaPlugin implements LegendLimiterApi {
+    private static LegendLimiterApi apiInstance;
 
-    private LimitConfig limitConfig;
-    private SqliteStorage storage;
-    private boolean reconcileScheduled;
-    private final Map<Material, Long> pendingNewItems = new EnumMap<>(Material.class);
-    private NamespacedKey newItemKey;
+    private MessageService messageService;
+    private ItemTagHandler tagHandler;
+    private LedgerStorage storage;
+    private GlobalLimitManager limitManager;
+    private WorldScanEngine scanEngine;
+    private BukkitTask backgroundScanTask;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
-        reloadPluginConfig();
-        newItemKey = new NamespacedKey(this, "tracked_new_item");
+        LimiterSettings settings = LimiterSettings.load(getConfig(), getLogger());
+        this.messageService = new MessageService(this);
+        this.tagHandler = new ItemTagHandler(this);
 
-        storage = new SqliteStorage(this);
-        getServer().getPluginManager().registerEvents(new LimitListener(this), this);
+        File dbFile = new File(getDataFolder(), "limits.db");
+        this.storage = new LedgerStorage(dbFile, getLogger());
+        LedgerStorage.LoadedDatabaseState initialState = storage.initializeAndLoad();
 
-        reconcileCounts();
-        getServer().getScheduler().runTaskTimer(this, this::reconcileCounts,
-                limitConfig.scanIntervalTicks(), limitConfig.scanIntervalTicks());
+        this.limitManager = new GlobalLimitManager(this, settings, tagHandler, storage, initialState);
+        this.limitManager.applyConfiguredStalePurge();
+        this.scanEngine = new WorldScanEngine(limitManager, tagHandler, getLogger());
 
-        getLogger().info("LegendItemsGlobalLimiter v" + getPluginMeta().getVersion() + " включён.");
+        registerListenersAndCommands();
+        getServer().getServicesManager().register(LegendLimiterApi.class, this, this, ServicePriority.Normal);
+        apiInstance = this;
+
+        scanEngine.runFullReconcile(settings.autoTrimExcessTracked());
+        restartBackgroundScanner();
+
+        getLogger().info("LegendItemsGlobalLimiter v" + getPluginMeta().getVersion()
+                + " enabled. Active rules: " + settings.rules().size() + ".");
     }
 
     @Override
     public void onDisable() {
+        if (backgroundScanTask != null) {
+            backgroundScanTask.cancel();
+            backgroundScanTask = null;
+        }
+        getServer().getServicesManager().unregister(LegendLimiterApi.class, this);
+        apiInstance = null;
+
+        if (limitManager != null) {
+            limitManager.flushAllToStorage();
+        }
         if (storage != null) {
-            storage.saveSnapshot(Collections.unmodifiableMap(new EnumMap<>(observedCounts)));
             storage.close();
         }
     }
 
-    public void reloadPluginConfig() {
+    public void reloadAll() {
         reloadConfig();
-        limitConfig = LimitConfig.load(getConfig(), getLogger());
+        LimiterSettings updated = LimiterSettings.load(getConfig(), getLogger());
+        messageService.reload();
+        limitManager.updateSettings(updated);
+        scanEngine.runFullReconcile(updated.autoTrimExcessTracked());
+        restartBackgroundScanner();
     }
 
-    /** Schedules one coalesced reconciliation for the next tick. */
-    public void scheduleReconcile() {
-        if (reconcileScheduled || !isEnabled()) {
-            return;
+    private void restartBackgroundScanner() {
+        if (backgroundScanTask != null) {
+            backgroundScanTask.cancel();
+            backgroundScanTask = null;
         }
-        reconcileScheduled = true;
-        getServer().getScheduler().runTask(this, () -> {
-            reconcileScheduled = false;
-            reconcileCounts();
-        });
+        final long cycleInterval = limitManager.settings().cycleIntervalTicks();
+        final long[] ticksSinceLastCycle = {0L};
+        this.backgroundScanTask = getServer().getScheduler().runTaskTimer(this, () -> {
+            ticksSinceLastCycle[0]++;
+            if (ticksSinceLastCycle[0] >= cycleInterval) {
+                ticksSinceLastCycle[0] = 0L;
+                scanEngine.runIncrementalStep();
+            } else {
+                scanEngine.runIncrementalStepIfActive();
+            }
+        }, 20L, 1L);
     }
 
-    /** Recounts accessible item locations. This operation is strictly read-only. */
-    public void reconcileCounts() {
-        if (limitConfig == null) {
-            return;
-        }
-        Map<Material, Long> snapshot = scanner.reconcile(limitConfig.rules().values(), newItemKey);
-        observedCounts.clear();
-        observedCounts.putAll(snapshot);
-        pendingNewItems.clear();
-        if (storage != null) {
-            storage.saveSnapshot(snapshot);
-        }
+    private void registerListenersAndCommands() {
+        var pm = getServer().getPluginManager();
+        pm.registerEvents(new ItemCreationListener(this, limitManager, scanEngine, tagHandler, messageService), this);
+        pm.registerEvents(new ItemLifecycleListener(limitManager, scanEngine, tagHandler), this);
+
+        PluginCommand cmd = Objects.requireNonNull(getCommand("ligl"), "Command 'ligl' missing in plugin.yml");
+        LiglCommand executor = new LiglCommand(this, limitManager, scanEngine, tagHandler, messageService);
+        cmd.setExecutor(executor);
+        cmd.setTabCompleter(executor);
     }
 
-    /** Kept as a compatibility alias for callers that only need a fresh count. */
-    public void refreshCounts() {
-        reconcileCounts();
-    }
-
-
-    /** Reserves capacity for an item that is about to be created by a supported event. */
-    public boolean reserveNewItem(Material material, int amount) {
-        LimitRule rule = getRule(material);
-        if (rule == null || amount <= 0) return true;
-        long pending = pendingNewItems.getOrDefault(material, 0L);
-        if (getObservedCount(material) + pending + amount > rule.limit()) return false;
-        pendingNewItems.merge(material, (long) amount, Long::sum);
-        return true;
-    }
-
-    /** Marks a newly created stack so reconciliation can never confuse it with legacy items. */
-    public ItemStack markNewItem(ItemStack stack) {
-        if (stack == null || stack.getType().isAir()) return stack;
-        ItemMeta meta = stack.getItemMeta();
-        if (meta != null) {
-            meta.getPersistentDataContainer().set(newItemKey, PersistentDataType.BYTE, (byte) 1);
-            stack.setItemMeta(meta);
-        }
-        return stack;
-    }
-
-    public LimitRule getRule(Material material) {
-        return limitConfig.rules().get(material);
-    }
-
-    public long getObservedCount(Material material) {
-        return observedCounts.getOrDefault(material, 0L);
-    }
-
-    public String message(String key) {
-        String prefix = getConfig().getString("messages.prefix", "");
-        String body = getConfig().getString("messages." + key, "");
-        return color(prefix + body);
-    }
-
-    private String color(String text) {
-        return ChatColor.translateAlternateColorCodes('&', text == null ? "" : text);
+    public static Optional<LegendLimiterApi> api() {
+        return Optional.ofNullable(apiInstance);
     }
 
     @Override
-    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        if (!sender.hasPermission("legenditemsgloballimiter.admin")) {
-            sender.sendMessage(message("no-permission"));
-            return true;
-        }
-        if (args.length != 1) {
-            sender.sendMessage(message("usage"));
-            return true;
-        }
+    public Optional<MaterialQuotaView> getQuota(Material material) {
+        return Optional.ofNullable(limitManager.getQuotaView(material));
+    }
 
-        switch (args[0].toLowerCase()) {
-            case "reload" -> {
-                reloadPluginConfig();
-                reconcileCounts();
-                sender.sendMessage(message("reloaded"));
-            }
-            case "reconcile" -> {
-                reconcileCounts();
-                sender.sendMessage(color("&aКоличество пересчитано. Существующие предметы не изменялись."));
-            }
-            case "status" -> {
-                sender.sendMessage(message("status-header"));
-                for (LimitRule rule : limitConfig.rules().values()) {
-                    sender.sendMessage(message("status-entry")
-                            .replace("%item%", rule.material().name())
-                            .replace("%current%", Long.toString(getObservedCount(rule.material())))
-                            .replace("%limit%", Long.toString(rule.limit())));
-                }
-            }
-            default -> sender.sendMessage(message("usage"));
+    @Override
+    public boolean canIssue(Material material, int amount) {
+        return limitManager.canAcquire(material, amount);
+    }
+
+    @Override
+    public Optional<ItemStack> tryIssueItem(
+            ItemStack stack,
+            UUID actorUuid,
+            String actorName,
+            String holderDescription
+    ) {
+        if (stack == null || stack.getType().isAir()) {
+            return Optional.empty();
         }
-        return true;
+        if (!limitManager.canAcquire(stack.getType(), stack.getAmount())) {
+            return Optional.empty();
+        }
+        return Optional.of(limitManager.issueDirectItem(
+                stack.clone(), AcquisitionSource.API, actorUuid, actorName, holderDescription));
+    }
+
+    @Override
+    public ItemStack forceIssueItem(
+            ItemStack stack,
+            AcquisitionSource source,
+            UUID actorUuid,
+            String actorName,
+            String holderDescription
+    ) {
+        return limitManager.issueDirectItem(
+                stack.clone(),
+                source == null ? AcquisitionSource.API : source,
+                actorUuid,
+                actorName,
+                holderDescription
+        );
     }
 }

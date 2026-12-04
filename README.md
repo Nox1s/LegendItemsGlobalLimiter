@@ -1,44 +1,121 @@
-# LegendItemsGlobalLimiter 1.0.5
+# LegendItemsGlobalLimiter v2.0.0
 
-Paper plugin for configurable global item limits. Java 25 / Paper API 26.3 (as configured by this project).
+Высокопроизводительный плагин для серверов **Paper** (`Java 25` / `Paper API 26.1–26.3`), обеспечивающий строгий глобальный контроль количества редких и уникальных предметов на всём сервере (например, Булавы `MACE`, Незеритовых слитков, Тотемов, Элитр и др.).
 
-## Build
+Плагин полностью переписан с нуля во ветке **2.0.0** для устранения архитектурных уязвимостей, просадок TPS и обходов лимита через выгрузку чанков или выход игроков с сервера.
 
-```powershell
+---
+
+## Ключевые возможности v2.0.0
+
+| Подсистема | Как реализовано |
+|---|---|
+| **Гибридный учёт (UUID-реестр + Стек-кэш)** | Нестакающиеся предметы (`maxStackSize == 1`, например `MACE`) получают невидимый `UUID` в `PersistentDataContainer` и фиксируются в SQLite-реестре. Выход игрока с сервера или прятание предмета в выгруженном чанке **не сбрасывает** глобальный счётчик. Стакающиеся предметы (`NETHERITE_INGOT`) учитываются через связку живого скана + офлайн-кэша игроков без поломки ванильного стакования. |
+| **Защита унаследованных предметов (`LEGACY`)** | Предметы, существовавшие на сервере до установки плагина, автоматически регистрируются со статусом `LEGACY` и **никогда не удаляются** при сверке. При снижении лимита в конфиге подавляются исключительно новые (`TRACKED`) экземпляры. |
+| **Инкрементальный сканер без лагов TPS** | Фоновая сверка мира разбита по тикам (`chunks-per-tick: 25`) и использует `Chunk#getTileEntities(false)` без дорогого клонирования NBT всех контейнеров мира. |
+| **Глубокая проверка вложенности** | Рекурсивно проверяются Шалкеровые ящики (`ShulkerBox`), блоки с сохранённым NBT-инвентарём, Мешки (`BundleMeta`), рамки, стойки для брони, мобы, грузовые лодки/вагонетки, эндер-сундуки и открытые сетки крафта. |
+| **Защита от дюпа (`Anti-Dupe`)** | Если в мире или инвентарях обнаруживаются два экземпляра с одинаковым `UUID`, клон автоматически удаляется с записью координат и владельца в консоль. |
+| **Полный перехват каналов получения** | Контролируются: верстак (включая точный расчёт `Shift-Click`, хотбар-кнопки, `Q` и `F`), редстоун-автокрафтер (`Crafter`), кузнечный стол, печи/плавильни, креатив, торговля с жителями, генерация лута в данжах, зловещие хранилища (`Vault`) и дроп с мобов. |
+| **Авто-освобождение слотов при уничтожении** | Если отслеживаемый предмет (или шалкер/мешок с ним внутри) сгорает в лаве/огне, падает в пустоту, исчезает по деспавну или ломается от износа — его `UUID` мгновенно списывается в реестре, освобождая слот для крафта другим игрокам. |
+| **SQLite WAL в отдельном потоке** | Постоянное соединение в режиме `WAL` с пакетными (`batch`) транзакциями в выделенном daemon-потоке без блокировки главного потока сервера. |
+
+---
+
+## Сборка проекта
+
+Требования: **JDK 25** и **Gradle 9+**.
+
+```bash
 gradle clean build
 ```
 
-Output: `build/libs/LegendItemsGlobalLimiter-1.0.5.jar`.
+Готовый артефакт создаётся по пути: `build/libs/LegendItemsGlobalLimiter-2.0.0.jar`.
 
-## Installation
+---
 
-1. Put the JAR in `plugins/`.
-2. Start the server and edit `plugins/LegendItemsGlobalLimiter/config.yml`.
-3. Restart the server or run `/ligl reload`.
+## Установка и настройка
 
-## Commands and permissions
+1. Поместите `LegendItemsGlobalLimiter-2.0.0.jar` в папку `plugins/`.
+2. Запустите сервер — плагин создаст `config.yml`, `messages.yml` и базу `limits.db`.
+3. Настройте лимиты в `plugins/LegendItemsGlobalLimiter/config.yml` и тексты в `messages.yml` (поддерживаются как **MiniMessage**, так и коды `&`).
+4. Примените настройки командой `/ligl reload`.
 
-- `/ligl status` — show observed counts.
-- `/ligl reconcile` — recount accessible locations and suppress excess **tagged new** items only.
-- `/ligl reload` — reload configuration.
-- `legenditemsgloballimiter.admin` — command access (OP by default).
-- `legenditemsgloballimiter.bypass` — bypass craft/creative acquisition checks (OP by default).
+### Пример `config.yml`
 
-## Legacy and new item policy
+```yaml
+scanner:
+  cycle-interval-ticks: 100
+  chunks-per-tick: 25
+  anti-dupe: true
+  auto-trim-excess-tracked: true
 
-- Items without the plugin's persistent-data marker are treated as legacy. Reconciliation never removes or edits them.
-- Items created by supported crafting and Creative-clone events are marked with a persistent-data marker. The marker is invisible and does not change the item's name, lore, enchantments, durability, or normal use; it is retained so the plugin can distinguish provenance.
-- If a configured material exceeds its limit, reconciliation removes only marked items, reducing stacks where possible. Untagged legacy items are never modified.
-- Online players are counted exactly once: their inventories, ender chests and cursors are scanned explicitly, and player entities are excluded from the loaded-chunk entity pass. The same exclusion is applied during suppression.
-- If the scanner cannot remove enough tagged items to resolve an excess, it logs the unresolved amount instead of touching protected items.
-- Example: if startup sees 9 unmarked items with a limit of 6, all 9 are preserved. Further supported creation is blocked. The plugin does not guess which of those 9 items should be deleted.
-- If there are 4 legacy items with a limit of 6, up to 2 newly crafted/Creative-created items can be admitted. Any marked excess is eligible for suppression.
-- Shift-click crafting for limited materials is blocked because one click may craft an uncertain number of outputs.
+ledger:
+  stale-expire-days: 0
 
-## Scope and limitations
+notifications:
+  deny-sound-enabled: true
+  deny-sound: "block.note_block.bass"
+  actionbar-enabled: true
 
-The scanner covers online player inventories and ender chests, inventories in loaded chunks, inventory-holding entities, dropped item entities, item frames, armor stands, and nested shulker-box contents. It does not force-load chunks and does not parse offline player `.dat` files or unloaded region files.
+defaults:
+  control-craft: true
+  control-crafter: true
+  control-smithing: true
+  control-smelting: true
+  control-creative: true
+  control-trading: true
+  control-loot: true
+  control-mob-drops: true
+  tag-stackable: false
 
-Automatic marking is currently implemented for normal crafting and Creative clone events. Items issued directly by commands (`/give`), command blocks, loot systems, or third-party plugins are not universally identifiable as newly created by Bukkit events and are not automatically tagged by this version. Such integrations require explicit hooks or a plugin API. Untagged items are deliberately protected, not deleted.
+items:
+  mace:
+    enabled: true
+    material: MACE
+    display-name: "Булава"
+    limit: 6
+  netherite_ingot:
+    enabled: false
+    material: NETHERITE_INGOT
+    display-name: "Незеритовый слиток"
+    limit: 32
+    tag-stackable: false
+```
 
-SQLite (`plugins/LegendItemsGlobalLimiter/limits.db`) stores diagnostic count snapshots; it is not an item-identity ledger.
+---
+
+## Команды и права
+
+Алиасы команды: `/ligl`, `/globallimiter`, `/itemlimiter`.
+
+| Команда | Описание |
+|---|---|
+| `/ligl status` | Показать текущее заполнение глобальных лимитов с детализацией (новые/старые, онлайн/офлайн/мир). |
+| `/ligl reconcile` | Запустить мгновенную полную сверку мира, анти-дюп проверку и подавление лишних новых (`TRACKED`) предметов. |
+| `/ligl inspect` | Проверить предмет в основной руке (`UUID` экземпляра, статус `LEGACY`/`TRACKED`, источник, создатель и последний владелец). |
+| `/ligl ledger <MATERIAL>` | Вывести список активных уникальных экземпляров материала в реестре и их последнее зафиксированное местоположение. |
+| `/ligl purge-stale <дни>` | Вручную списать из реестра экземпляры, которые не появлялись в онлайне/мире более указанного числа дней. |
+| `/ligl reload` | Безопасно перезагрузить `config.yml`, `messages.yml` и перезапустить фоновый сканер. |
+
+### Права доступа (`Permissions`)
+
+| Право | По умолчанию | Описание |
+|---|---|---|
+| `legenditemsgloballimiter.admin` | `op` | Доступ ко всем административным командам `/ligl`. |
+| `legenditemsgloballimiter.bypass` | `op` | Обход ограничений лимита при крафте, ковке, торговле и креативе. |
+
+---
+
+## Developer API (`LegendLimiterApi`)
+
+Другие плагины (кастомные крафты, кейсы, магазины) могут обращаться к сервису через `ServicesManager` или статический метод `LegendItemsGlobalLimiter.api()`:
+
+```java
+LegendItemsGlobalLimiter.api().ifPresent(api -> {
+    if (api.canIssue(Material.MACE, 1)) {
+        ItemStack mace = new ItemStack(Material.MACE);
+        api.tryIssueItem(mace, player.getUniqueId(), player.getName(), "crate:legendary")
+           .ifPresent(tagged -> player.getInventory().addItem(tagged));
+    }
+});
+```

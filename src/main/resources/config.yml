@@ -1,26 +1,49 @@
-# Интервал пересчёта видимых серверу предметов (в тиках).
-# 20 тиков = примерно 1 секунда.
-scan-interval-ticks: 20
+# ============================================================================
+# LegendItemsGlobalLimiter v2.0.0
+# Глобальный контроль количества редких и уникальных предметов на сервере.
+# Автор: Nox1s (LegendDev)
+# ============================================================================
 
-# Предметы без служебного PDC-тега считаются унаследованными и никогда не удаляются.
-# Новые предметы, созданные через поддерживаемые события крафта/Creative, помечаются;
-# если они приводят к превышению, удаляется только помеченное количество.
+scanner:
+  # Интервал между фоновыми циклами инкрементальной сверки мира (в тиках, 20 тиков = 1 сек).
+  cycle-interval-ticks: 100
+  # Максимальное число загруженных чанков, обрабатываемых за 1 тик (защита от просадок TPS).
+  chunks-per-tick: 25
+  # Защита от дюпа: дубликаты с одинаковым UUID экземпляра автоматически удаляются.
+  anti-dupe: true
+  # Подавлять лишние НОВЫЕ (TRACKED) предметы при пересчёте, если лимит был уменьшен.
+  # Унаследованные (LEGACY) предметы защищены всегда и никогда не удаляются.
+  auto-trim-excess-tracked: true
+
+ledger:
+  # Автоматическое списание неактивных экземпляров, которые не встречались N дней (0 = выкл).
+  stale-expire-days: 0
+
+notifications:
+  deny-sound-enabled: true
+  deny-sound: "block.note_block.bass"
+  actionbar-enabled: true
+
+defaults:
+  control-craft: true
+  control-crafter: true
+  control-smithing: true
+  control-smelting: true
+  control-creative: true
+  control-trading: true
+  control-loot: true
+  control-mob-drops: true
+  tag-stackable: false
+
 items:
   mace:
     enabled: true
     material: MACE
+    display-name: "Булава"
     limit: 6
   netherite_ingot:
     enabled: false
     material: NETHERITE_INGOT
+    display-name: "Незеритовый слиток"
     limit: 32
-
-messages:
-  prefix: "&8[&6LegendItems&8] "
-  limit-reached: "&cГлобальный лимит предмета &f%item% &cисчерпан (&f%limit%&c)."
-  reloaded: "&aКонфигурация перезагружена."
-  status-header: "&6Текущие глобальные лимиты:"
-  status-entry: "&e%item%&7: &f%current%&7/&f%limit%"
-  no-permission: "&cНедостаточно прав."
-  usage: "&cИспользование: /ligl <reload|status|reconcile>"
-  db-error: "&cОшибка сохранения статистики. Подробности в консоли."
+    tag-stackable: false

@@ -2,19 +2,21 @@ name: LegendItemsGlobalLimiter
 version: '${version}'
 main: com.nox1s.LegendItemsGlobalLimiter
 api-version: '26.1'
-description: Глобальные лимиты количества предметов на сервере
+description: Глобальный контроль лимитов редких предметов на сервере Paper
 author: Nox1s
+website: https://github.com/Nox1s/LegendItemsGlobalLimiter
 libraries:
   - org.xerial:sqlite-jdbc:3.54.1.0
 commands:
   ligl:
     description: Управление глобальными лимитами предметов
-    usage: /ligl <reload|status|reconcile>
+    usage: /ligl <status|reconcile|inspect|ledger|purge-stale|reload>
+    aliases: [globallimiter, itemlimiter]
     permission: legenditemsgloballimiter.admin
 permissions:
   legenditemsgloballimiter.admin:
-    description: Управление LegendItemsGlobalLimiter
+    description: Полный доступ к командам администрирования LegendItemsGlobalLimiter
     default: op
   legenditemsgloballimiter.bypass:
-    description: Обход ограничений при получении предметов
+    description: Обход глобальных ограничений при создании и получении предметов
     default: op

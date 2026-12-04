@@ -1,0 +1,33 @@
+# Локализация LegendItemsGlobalLimiter (поддерживаются MiniMessage и &-коды)
+
+prefix: "&8[&6LegendItems&8] &r"
+
+no-permission: "&cУ вас недостаточно прав для выполнения этой команды."
+usage: "&eИспользование: &f/ligl <status|reconcile|inspect|ledger|purge-stale|reload>"
+reloaded: "&aКонфигурация и локализация успешно перезагружены."
+
+limit-reached: "&cГлобальный лимит предмета &f%item% &cдостигнут (&f%current%&7/&f%limit%&c)."
+limit-reached-actionbar: "&cЛимит &f%item% &cисчерпан (&f%current%&7/&f%limit%&c)"
+shift-craft-exceeds: "&cПри массовом крафте получится до &f%amount% шт.&c, но до лимита &f%item% &cосталось всего &f%remaining% шт. &7Создавайте по одному."
+
+reconcile-complete: "&aПолная сверка завершена: проверено правил &f%rules%&a, подавлено лишних новых предметов: &f%trimmed%&a, устранено дубликатов: &f%dupes%&a. Унаследованные предметы не затронуты."
+
+status-header: "&6Глобальные лимиты предметов:"
+status-empty: "&7Активные правила лимитов не настроены."
+status-entry-unique: "&e%item% &8(&7%material%&8)&7: &f%current%&7/&f%limit% &8[&aдоступно: %remaining%&8 | &7новых: %tracked%, старых: %legacy%&8]"
+status-entry-stackable: "&e%item% &8(&7%material%&8)&7: &f%current%&7/&f%limit% &8[&aдоступно: %remaining%&8 | &7онлайн: %online%, офлайн: %offline%, мир: %world%&8]"
+
+player-only: "&cЭта подкоманда доступна только игроку в игре."
+inspect-empty-hand: "&cВозьмите предмет в основную руку для проверки."
+inspect-untracked: "&7Предмет &f%material% &7не имеет уникальной метки реестра (&fне отслеживается / стакающийся&7)."
+inspect-info: "&6Информация об экземпляре &f%material%&6:\n &7UUID: &f%id%\n &7Статус: &e%origin% &8(&7источник: &f%source%&8)\n &7Создатель: &f%creator%\n &7Последний владелец/место: &f%holder%"
+
+ledger-usage: "&cИспользование: &f/ligl ledger <MATERIAL>"
+ledger-unknown-material: "&cДля материала &f%material% &cнет активного уникального реестра."
+ledger-header: "&6Активные экземпляры &f%material% &7(&f%count%&7):"
+ledger-empty: "&7В реестре пока нет активных экземпляров &f%material%&7."
+ledger-entry: " &8- &f%short_id% &7| &e%origin% &7| источник: &f%source% &7| место: &f%holder%"
+
+purge-usage: "&cИспользование: &f/ligl purge-stale <кол-во_дней>"
+purge-invalid-days: "&cУкажите положительное число дней (например, 30)."
+purge-complete: "&aУдалено устаревших записей из реестра (старше %days% дн.): &f%removed%&a."
