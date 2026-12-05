@@ -16,8 +16,10 @@ import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -31,6 +33,7 @@ public final class ItemTagHandler {
     private final NamespacedKey pendingKey;
     private final NamespacedKey sourceKey;
     private final NamespacedKey creatorKey;
+    private final NamespacedKey createdAtKey;
     private final NamespacedKey stackableTrackedKey;
     private final NamespacedKey legacyV1NewKey;
 
@@ -40,6 +43,7 @@ public final class ItemTagHandler {
         this.pendingKey = new NamespacedKey(plugin, "pending_new");
         this.sourceKey = new NamespacedKey(plugin, "source");
         this.creatorKey = new NamespacedKey(plugin, "creator");
+        this.createdAtKey = new NamespacedKey(plugin, "created_at");
         this.stackableTrackedKey = new NamespacedKey(plugin, "tracked_stack");
         this.legacyV1NewKey = new NamespacedKey(plugin, "tracked_new_item");
     }
@@ -63,6 +67,22 @@ public final class ItemTagHandler {
         }
     }
 
+    public boolean hasAnyTrackingTag(ItemStack stack) {
+        if (stack == null || stack.getType().isAir() || !stack.hasItemMeta()) {
+            return false;
+        }
+        ItemMeta meta = stack.getItemMeta();
+        if (meta == null) {
+            return false;
+        }
+        PersistentDataContainer pdc = meta.getPersistentDataContainer();
+        return pdc.has(instanceIdKey, PersistentDataType.STRING)
+                || pdc.has(originKey, PersistentDataType.STRING)
+                || pdc.has(stackableTrackedKey, PersistentDataType.BYTE)
+                || pdc.has(legacyV1NewKey, PersistentDataType.BYTE)
+                || pdc.has(pendingKey, PersistentDataType.BYTE);
+    }
+
     public ItemOrigin readOrigin(ItemStack stack) {
         if (stack == null || stack.getType().isAir() || !stack.hasItemMeta()) {
             return ItemOrigin.LEGACY;
@@ -82,6 +102,18 @@ public final class ItemTagHandler {
             return ItemOrigin.TRACKED;
         }
         return ItemOrigin.LEGACY;
+    }
+
+    public long readCreatedAt(ItemStack stack, long fallback) {
+        if (stack == null || stack.getType().isAir() || !stack.hasItemMeta()) {
+            return fallback;
+        }
+        ItemMeta meta = stack.getItemMeta();
+        if (meta == null) {
+            return fallback;
+        }
+        Long val = meta.getPersistentDataContainer().get(createdAtKey, PersistentDataType.LONG);
+        return val == null ? fallback : val;
     }
 
     public AcquisitionSource readSource(ItemStack stack) {
@@ -135,7 +167,8 @@ public final class ItemTagHandler {
             UUID instanceId,
             ItemOrigin origin,
             AcquisitionSource source,
-            String creatorName
+            String creatorName,
+            long createdAt
     ) {
         if (stack == null || stack.getType().isAir()) {
             return stack;
@@ -148,6 +181,7 @@ public final class ItemTagHandler {
         pdc.set(instanceIdKey, PersistentDataType.STRING, instanceId.toString());
         pdc.set(originKey, PersistentDataType.STRING, origin.name());
         pdc.set(sourceKey, PersistentDataType.STRING, source.name());
+        pdc.set(createdAtKey, PersistentDataType.LONG, createdAt);
         if (creatorName != null && !creatorName.isBlank()) {
             pdc.set(creatorKey, PersistentDataType.STRING, creatorName);
         }
@@ -168,6 +202,7 @@ public final class ItemTagHandler {
         pdc.set(pendingKey, PersistentDataType.BYTE, (byte) 1);
         pdc.set(originKey, PersistentDataType.STRING, ItemOrigin.TRACKED.name());
         pdc.set(sourceKey, PersistentDataType.STRING, source.name());
+        pdc.set(createdAtKey, PersistentDataType.LONG, System.currentTimeMillis());
         if (creatorName != null && !creatorName.isBlank()) {
             pdc.set(creatorKey, PersistentDataType.STRING, creatorName);
         }
@@ -204,9 +239,50 @@ public final class ItemTagHandler {
             pdc.remove(originKey);
             pdc.remove(sourceKey);
             pdc.remove(creatorKey);
+            pdc.remove(createdAtKey);
             stack.setItemMeta(meta);
         }
         return stack;
+    }
+
+    public Map<Material, Long> countMaterialsInTree(ItemStack root, Set<Material> targetMaterials) {
+        if (root == null || root.getType().isAir() || targetMaterials == null || targetMaterials.isEmpty()) {
+            return Map.of();
+        }
+        Map<Material, Long> counts = new EnumMap<>(Material.class);
+        countMaterialsRecursive(root, targetMaterials, counts, 0);
+        return counts;
+    }
+
+    private void countMaterialsRecursive(
+            ItemStack stack,
+            Set<Material> targets,
+            Map<Material, Long> sink,
+            int depth
+    ) {
+        if (stack == null || stack.getType().isAir() || depth > MAX_NESTING_DEPTH) {
+            return;
+        }
+        if (targets.contains(stack.getType())) {
+            sink.merge(stack.getType(), (long) stack.getAmount(), Long::sum);
+        }
+        if (!stack.hasItemMeta()) {
+            return;
+        }
+        ItemMeta meta = stack.getItemMeta();
+        if (meta instanceof BlockStateMeta blockMeta && blockMeta.hasBlockState()) {
+            BlockState state = blockMeta.getBlockState();
+            if (state instanceof InventoryHolder holder) {
+                for (ItemStack nested : holder.getInventory().getContents()) {
+                    countMaterialsRecursive(nested, targets, sink, depth + 1);
+                }
+            }
+        }
+        if (meta instanceof BundleMeta bundleMeta && bundleMeta.hasItems()) {
+            for (ItemStack nested : bundleMeta.getItems()) {
+                countMaterialsRecursive(nested, targets, sink, depth + 1);
+            }
+        }
     }
 
     public Set<UUID> extractAllInstanceIds(ItemStack root) {

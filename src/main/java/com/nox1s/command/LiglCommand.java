@@ -30,7 +30,7 @@ import java.util.UUID;
 public final class LiglCommand implements CommandExecutor, TabCompleter {
     private static final String ADMIN_PERMISSION = "legenditemsgloballimiter.admin";
     private static final List<String> SUBCOMMANDS = List.of(
-            "status", "reconcile", "inspect", "ledger", "purge-stale", "reload"
+            "status", "reconcile", "inspect", "ledger", "purge-stale", "clear-cache", "reload"
     );
 
     private final LegendItemsGlobalLimiter plugin;
@@ -75,6 +75,7 @@ public final class LiglCommand implements CommandExecutor, TabCompleter {
             case "inspect" -> handleInspect(sender);
             case "ledger" -> handleLedger(sender, args);
             case "purge-stale" -> handlePurgeStale(sender, args);
+            case "clear-cache" -> handleClearCache(sender);
             case "reload" -> handleReload(sender);
             default -> messages.send(sender, "usage");
         }
@@ -90,28 +91,17 @@ public final class LiglCommand implements CommandExecutor, TabCompleter {
         messages.send(sender, "status-header");
         for (MaterialQuotaView view : views) {
             ItemLimitRule rule = view.rule();
-            if (rule.usesUniqueLedger()) {
-                messages.send(sender, "status-entry-unique", Map.of(
-                        "item", rule.displayName(),
-                        "material", rule.material().name(),
-                        "current", Long.toString(view.effectiveTotal()),
-                        "limit", Long.toString(rule.limit()),
-                        "remaining", Long.toString(view.remaining()),
-                        "tracked", Long.toString(view.activeTracked()),
-                        "legacy", Long.toString(view.activeLegacy())
-                ));
-            } else {
-                messages.send(sender, "status-entry-stackable", Map.of(
-                        "item", rule.displayName(),
-                        "material", rule.material().name(),
-                        "current", Long.toString(view.effectiveTotal()),
-                        "limit", Long.toString(rule.limit()),
-                        "remaining", Long.toString(view.remaining()),
-                        "online", Long.toString(view.onlineStackable()),
-                        "offline", Long.toString(view.offlineStackable()),
-                        "world", Long.toString(view.worldStackable())
-                ));
-            }
+            messages.send(sender, "status-entry", Map.of(
+                    "item", rule.displayName(),
+                    "material", rule.material().name(),
+                    "current", Long.toString(view.effectiveTotal()),
+                    "limit", Long.toString(rule.limit()),
+                    "remaining", Long.toString(view.remaining()),
+                    "online", Long.toString(view.onlinePlayersCount()),
+                    "offline", Long.toString(view.offlinePlayersCount()),
+                    "loaded", Long.toString(view.loadedChunksCount()),
+                    "unloaded", Long.toString(view.unloadedChunksCount())
+            ));
         }
     }
 
@@ -119,9 +109,15 @@ public final class LiglCommand implements CommandExecutor, TabCompleter {
         ReconcileReport report = scanner.runFullReconcile(true);
         messages.send(sender, "reconcile-complete", Map.of(
                 "rules", Integer.toString(report.rulesChecked()),
-                "trimmed", Long.toString(report.trimmedTrackedItems()),
+                "trimmed", Long.toString(report.trimmedItems()),
                 "dupes", Long.toString(report.duplicatesRemoved())
         ));
+    }
+
+    private void handleClearCache(CommandSender sender) {
+        manager.clearAllOfflineAndUnloadedCaches();
+        scanner.runFullReconcile(true);
+        messages.send(sender, "cache-cleared");
     }
 
     private void handleInspect(CommandSender sender) {

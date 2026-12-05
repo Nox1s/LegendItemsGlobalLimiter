@@ -11,24 +11,24 @@ import java.util.UUID;
 public record PlayerHoldingSnapshot(
         UUID playerUuid,
         String playerName,
-        Map<Material, Long> stackableCounts,
+        Map<Material, Long> counts,
         long updatedAt
 ) {
     public PlayerHoldingSnapshot {
         Objects.requireNonNull(playerUuid, "playerUuid cannot be null");
         playerName = playerName == null ? "unknown" : playerName;
         Map<Material, Long> copy = new EnumMap<>(Material.class);
-        if (stackableCounts != null) {
-            stackableCounts.forEach((mat, val) -> {
+        if (counts != null) {
+            counts.forEach((mat, val) -> {
                 if (mat != null && val != null && val > 0) {
                     copy.put(mat, val);
                 }
             });
         }
-        stackableCounts = Collections.unmodifiableMap(copy);
+        counts = Collections.unmodifiableMap(copy);
     }
 
     public long countFor(Material material) {
-        return stackableCounts.getOrDefault(material, 0L);
+        return counts.getOrDefault(material, 0L);
     }
 }

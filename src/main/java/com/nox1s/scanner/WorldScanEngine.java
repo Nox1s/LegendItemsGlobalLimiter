@@ -1,7 +1,10 @@
 package com.nox1s.scanner;
 
 import com.nox1s.config.ItemLimitRule;
+import com.nox1s.config.MessageService;
 import com.nox1s.model.AcquisitionSource;
+import com.nox1s.model.ChunkHoldingSnapshot;
+import com.nox1s.model.ChunkKey;
 import com.nox1s.model.ItemOrigin;
 import com.nox1s.model.MaterialQuotaView;
 import com.nox1s.model.PlayerHoldingSnapshot;
@@ -32,8 +35,10 @@ import org.bukkit.inventory.ItemStack;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -41,34 +46,37 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.logging.Logger;
 
 public final class WorldScanEngine {
     private final GlobalLimitManager manager;
     private final ItemTagHandler tagHandler;
+    private final MessageService messages;
     private final Logger logger;
 
-    private record ChunkCoord(UUID worldId, int x, int z) {
-    }
-
-    private final Deque<ChunkCoord> pendingChunks = new ArrayDeque<>();
-    private final Set<Inventory> cycleVisitedInventories = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Deque<ChunkKey> pendingChunks = new ArrayDeque<>();
     private final Set<UUID> cycleSeenInstanceIds = new HashSet<>();
-    private final Map<Material, Long> cycleWorldStackables = new EnumMap<>(Material.class);
     private final List<TrackedItemRecord> cycleDirtyRecords = new ArrayList<>();
     private boolean cycleActive;
+    private boolean initialBootCompleted;
 
-    public WorldScanEngine(GlobalLimitManager manager, ItemTagHandler tagHandler, Logger logger) {
+    public WorldScanEngine(
+            GlobalLimitManager manager,
+            ItemTagHandler tagHandler,
+            MessageService messages,
+            Logger logger
+    ) {
         this.manager = manager;
         this.tagHandler = tagHandler;
+        this.messages = messages;
         this.logger = logger;
     }
 
     public void resetIncrementalCycle() {
         pendingChunks.clear();
-        cycleVisitedInventories.clear();
         cycleSeenInstanceIds.clear();
-        cycleWorldStackables.clear();
         cycleDirtyRecords.clear();
         cycleActive = false;
     }
@@ -91,24 +99,24 @@ public final class WorldScanEngine {
         int budget = manager.settings().chunksPerTick();
         int processed = 0;
         long[] dupesRemoved = {0L};
-        long[] newLegacy = {0L};
+        Set<Inventory> stepVisited = Collections.newSetFromMap(new IdentityHashMap<>());
 
         while (processed < budget && !pendingChunks.isEmpty()) {
-            ChunkCoord coord = pendingChunks.pollFirst();
-            World world = Bukkit.getWorld(coord.worldId());
-            if (world == null || !world.isChunkLoaded(coord.x(), coord.z())) {
+            ChunkKey key = pendingChunks.pollFirst();
+            World world = Bukkit.getWorld(key.worldName());
+            if (world == null || !world.isChunkLoaded(key.x(), key.z())) {
                 continue;
             }
-            Chunk chunk = world.getChunkAt(coord.x(), coord.z());
-            inspectChunk(
-                    chunk, cycleVisitedInventories, cycleSeenInstanceIds,
-                    cycleWorldStackables, cycleDirtyRecords, dupesRemoved, newLegacy
+            Chunk chunk = world.getChunkAt(key.x(), key.z());
+            ChunkHoldingSnapshot snap = inspectChunk(
+                    chunk, stepVisited, cycleSeenInstanceIds, cycleDirtyRecords, dupesRemoved, false
             );
+            manager.putLoadedChunkSnapshot(snap);
             processed++;
         }
 
         if (pendingChunks.isEmpty()) {
-            finishCycle(dupesRemoved[0]);
+            finishCycle(stepVisited);
         }
     }
 
@@ -116,190 +124,192 @@ public final class WorldScanEngine {
         resetIncrementalCycle();
         cycleActive = true;
         for (World world : Bukkit.getWorlds()) {
-            UUID worldId = world.getUID();
+            String worldName = world.getName();
             for (Chunk chunk : world.getLoadedChunks()) {
-                pendingChunks.addLast(new ChunkCoord(worldId, chunk.getX(), chunk.getZ()));
+                pendingChunks.addLast(new ChunkKey(worldName, chunk.getX(), chunk.getZ()));
             }
         }
     }
 
-    private void finishCycle(long chunkDupesRemoved) {
-        Map<Material, Long> onlineStackables = new EnumMap<>(Material.class);
-        List<PlayerHoldingSnapshot> playerSnapshots = new ArrayList<>();
-        long[] playerDupes = {chunkDupesRemoved};
-        long[] newLegacy = {0L};
-
+    private void finishCycle(Set<Inventory> visited) {
+        long[] dupes = {0L};
         for (Player player : Bukkit.getOnlinePlayers()) {
-            playerSnapshots.add(inspectSinglePlayer(
-                    player, cycleVisitedInventories, cycleSeenInstanceIds,
-                    onlineStackables, cycleDirtyRecords, playerDupes, newLegacy
-            ));
+            PlayerHoldingSnapshot snap = inspectSinglePlayer(
+                    player, visited, cycleSeenInstanceIds, cycleDirtyRecords, dupes, false
+            );
+            manager.putOnlinePlayerSnapshot(snap);
         }
-
-        manager.updateScanSnapshots(onlineStackables, cycleWorldStackables, playerSnapshots, cycleDirtyRecords);
+        manager.flushDirtyMetadataAndSnapshots(cycleDirtyRecords);
         resetIncrementalCycle();
 
         if (manager.settings().autoTrimExcessTracked()) {
-            suppressExcessTrackedIfAny();
+            suppressExcessItems();
         }
     }
 
     public ReconcileReport runFullReconcile(boolean suppressExcess) {
         resetIncrementalCycle();
+        boolean isFirstBoot = !initialBootCompleted;
+        initialBootCompleted = true;
+
         Map<Material, ItemLimitRule> rules = manager.activeRules();
         if (rules.isEmpty()) {
-            return new ReconcileReport(0, 0, 0, 0);
+            return new ReconcileReport(0, 0, 0);
         }
 
         Set<Inventory> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<UUID> seenIds = new HashSet<>();
-        Map<Material, Long> onlineStackables = new EnumMap<>(Material.class);
-        Map<Material, Long> worldStackables = new EnumMap<>(Material.class);
         List<PlayerHoldingSnapshot> playerSnapshots = new ArrayList<>();
+        List<ChunkHoldingSnapshot> chunkSnapshots = new ArrayList<>();
         List<TrackedItemRecord> dirtyRecords = new ArrayList<>();
         long[] dupesRemoved = {0L};
-        long[] legacyRegistered = {0L};
 
         for (Player player : Bukkit.getOnlinePlayers()) {
             playerSnapshots.add(inspectSinglePlayer(
-                    player, visited, seenIds, onlineStackables,
-                    dirtyRecords, dupesRemoved, legacyRegistered
+                    player, visited, seenIds, dirtyRecords, dupesRemoved, isFirstBoot
             ));
         }
 
         for (World world : Bukkit.getWorlds()) {
             for (Chunk chunk : world.getLoadedChunks()) {
-                inspectChunk(
-                        chunk, visited, seenIds, worldStackables,
-                        dirtyRecords, dupesRemoved, legacyRegistered
-                );
+                chunkSnapshots.add(inspectChunk(
+                        chunk, visited, seenIds, dirtyRecords, dupesRemoved, isFirstBoot
+                ));
             }
         }
 
-        manager.updateScanSnapshots(onlineStackables, worldStackables, playerSnapshots, dirtyRecords);
+        manager.replaceFullScanState(playerSnapshots, chunkSnapshots, dirtyRecords);
 
         long trimmedTotal = 0L;
         if (suppressExcess) {
-            trimmedTotal = suppressExcessTrackedIfAny();
+            trimmedTotal = suppressExcessItems();
         }
-        return new ReconcileReport(rules.size(), trimmedTotal, dupesRemoved[0], legacyRegistered[0]);
+        return new ReconcileReport(rules.size(), trimmedTotal, dupesRemoved[0]);
     }
 
-    public PlayerHoldingSnapshot scanPlayerNow(Player player) {
+    public PlayerHoldingSnapshot refreshPlayerState(Player player, boolean enforceExcessTrim) {
         Set<Inventory> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        Set<UUID> seenInPlayer = new HashSet<>();
-        Map<Material, Long> playerStackables = new EnumMap<>(Material.class);
+        Set<UUID> seenIds = new HashSet<>();
         List<TrackedItemRecord> dirty = new ArrayList<>();
         long[] dupes = {0L};
-        long[] legacy = {0L};
 
-        PlayerHoldingSnapshot snapshot = inspectSinglePlayer(
-                player, visited, seenInPlayer, playerStackables, dirty, dupes, legacy
+        PlayerHoldingSnapshot playerSnap = inspectSinglePlayer(
+                player, visited, seenIds, dirty, dupes, false
         );
+        manager.putOnlinePlayerSnapshot(playerSnap);
 
-        for (Entity nearby : player.getNearbyEntities(4.0, 4.0, 4.0)) {
-            if (nearby instanceof Item droppedItem) {
-                ItemStack stack = droppedItem.getItemStack();
-                if (tagHandler.isPendingNew(stack)) {
-                    String holder = "drop@" + formatEntityLocation(droppedItem);
-                    TransformResult res = tagHandler.transformTree(stack, s ->
-                            inspectAndNormalizeStack(s, holder, player.getUniqueId(), player.getName(),
-                                    seenInPlayer, null, dirty, dupes, legacy));
-                    if (res.modified()) {
-                        if (res.stack() == null || res.stack().getType().isAir()) {
-                            droppedItem.remove();
-                        } else {
-                            droppedItem.setItemStack(res.stack());
-                        }
-                    }
-                }
+        Chunk chunk = player.getLocation().getChunk();
+        if (chunk.isLoaded()) {
+            ChunkHoldingSnapshot chunkSnap = inspectChunk(
+                    chunk, visited, seenIds, dirty, dupes, false
+            );
+            manager.putLoadedChunkSnapshot(chunkSnap);
+        }
+
+        if (!dirty.isEmpty()) {
+            manager.flushDirtyMetadataAndSnapshots(dirty);
+        }
+        if (enforceExcessTrim && manager.settings().autoTrimExcessTracked()) {
+            suppressExcessItems();
+        }
+        return playerSnap;
+    }
+
+    public void reconcileActivePlayersAndNearbyChunks() {
+        Set<Inventory> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<UUID> seenIds = new HashSet<>();
+        Set<ChunkKey> scannedChunks = new HashSet<>();
+        List<TrackedItemRecord> dirty = new ArrayList<>();
+        long[] dupes = {0L};
+
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            PlayerHoldingSnapshot pSnap = inspectSinglePlayer(
+                    player, visited, seenIds, dirty, dupes, false
+            );
+            manager.putOnlinePlayerSnapshot(pSnap);
+
+            Chunk c = player.getLocation().getChunk();
+            ChunkKey key = new ChunkKey(c.getWorld().getName(), c.getX(), c.getZ());
+            if (c.isLoaded() && scannedChunks.add(key)) {
+                manager.putLoadedChunkSnapshot(inspectChunk(c, visited, seenIds, dirty, dupes, false));
             }
         }
 
         if (!dirty.isEmpty()) {
-            manager.updateScanSnapshots(
-                    recountAllOnlineStackables(),
-                    getCachedWorldStackables(),
-                    List.of(snapshot),
-                    dirty
-            );
-        } else {
-            manager.updateSinglePlayerSnapshot(snapshot);
+            manager.flushDirtyMetadataAndSnapshots(dirty);
         }
-        return snapshot;
+        suppressExcessItems();
     }
 
-    private Map<Material, Long> recountAllOnlineStackables() {
-        Map<Material, Long> totals = new EnumMap<>(Material.class);
+    public void onPlayerQuit(Player player) {
         Set<Inventory> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (Player online : Bukkit.getOnlinePlayers()) {
-            accumulateStackablesInInventory(online.getInventory(), visited, totals);
-            accumulateStackablesInInventory(online.getEnderChest(), visited, totals);
-            accumulateStackablesInStack(online.getItemOnCursor(), totals);
-            Inventory top = getVirtualTopInventory(online);
-            if (top != null) {
-                accumulateStackablesInInventory(top, visited, totals);
-            }
+        Set<UUID> seenIds = new HashSet<>();
+        List<TrackedItemRecord> dirty = new ArrayList<>();
+        long[] dupes = {0L};
+
+        PlayerHoldingSnapshot finalSnap = inspectSinglePlayer(
+                player, visited, seenIds, dirty, dupes, false
+        );
+        manager.onPlayerQuit(finalSnap);
+        if (!dirty.isEmpty()) {
+            manager.flushDirtyMetadataAndSnapshots(dirty);
         }
-        return totals;
     }
 
-    private Map<Material, Long> getCachedWorldStackables() {
-        Map<Material, Long> current = new EnumMap<>(Material.class);
-        for (MaterialQuotaView view : manager.getAllQuotaViews()) {
-            if (!view.rule().usesUniqueLedger() && view.worldStackable() > 0) {
-                current.put(view.rule().material(), view.worldStackable());
-            }
-        }
-        return current;
-    }
-
-    private void accumulateStackablesInInventory(Inventory inv, Set<Inventory> visited, Map<Material, Long> sink) {
-        if (inv == null || !visited.add(inv)) {
+    public void onChunkLoad(Chunk chunk) {
+        if (manager.activeRules().isEmpty()) {
             return;
         }
-        for (int slot = 0; slot < inv.getSize(); slot++) {
-            accumulateStackablesInStack(inv.getItem(slot), sink);
+        Set<Inventory> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<UUID> seenIds = new HashSet<>();
+        List<TrackedItemRecord> dirty = new ArrayList<>();
+        long[] dupes = {0L};
+
+        ChunkHoldingSnapshot snap = inspectChunk(chunk, visited, seenIds, dirty, dupes, false);
+        manager.putLoadedChunkSnapshot(snap);
+        if (!dirty.isEmpty()) {
+            manager.flushDirtyMetadataAndSnapshots(dirty);
         }
     }
 
-    private void accumulateStackablesInStack(ItemStack stack, Map<Material, Long> sink) {
-        if (stack == null || stack.getType().isAir()) {
+    public void onChunkUnload(Chunk chunk) {
+        if (manager.activeRules().isEmpty()) {
             return;
         }
-        tagHandler.transformTree(stack, s -> {
-            ItemLimitRule rule = manager.getRule(s.getType());
-            if (rule != null && !rule.usesUniqueLedger()) {
-                sink.merge(s.getType(), (long) s.getAmount(), Long::sum);
-            }
-            return TransformResult.unchanged(s);
-        });
+        Set<Inventory> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<UUID> seenIds = new HashSet<>();
+        List<TrackedItemRecord> dirty = new ArrayList<>();
+        long[] dupes = {0L};
+
+        ChunkHoldingSnapshot snap = inspectChunk(chunk, visited, seenIds, dirty, dupes, false);
+        manager.onChunkUnloaded(snap);
+        if (!dirty.isEmpty()) {
+            manager.flushDirtyMetadataAndSnapshots(dirty);
+        }
     }
 
     private PlayerHoldingSnapshot inspectSinglePlayer(
             Player player,
             Set<Inventory> visitedInventories,
             Set<UUID> seenInstanceIds,
-            Map<Material, Long> globalOnlineStackablesSink,
             List<TrackedItemRecord> dirtyRecordsSink,
             long[] dupesRemoved,
-            long[] legacyRegistered
+            boolean treatUntaggedAsLegacy
     ) {
-        Map<Material, Long> playerOwnStackables = new EnumMap<>(Material.class);
-        String holder = "player:" + player.getName();
+        Map<Material, Long> counts = new EnumMap<>(Material.class);
         UUID pUuid = player.getUniqueId();
         String pName = player.getName();
 
-        inspectInventory(player.getInventory(), holder, pUuid, pName, visitedInventories,
-                seenInstanceIds, playerOwnStackables, dirtyRecordsSink, dupesRemoved, legacyRegistered);
+        inspectInventory(player.getInventory(), "player:" + pName, pUuid, pName, visitedInventories,
+                seenInstanceIds, counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy);
         inspectInventory(player.getEnderChest(), "enderchest:" + pName, pUuid, pName, visitedInventories,
-                seenInstanceIds, playerOwnStackables, dirtyRecordsSink, dupesRemoved, legacyRegistered);
+                seenInstanceIds, counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy);
 
         ItemStack cursor = player.getItemOnCursor();
         if (cursor != null && !cursor.getType().isAir()) {
             TransformResult cursorRes = tagHandler.transformTree(cursor, s ->
                     inspectAndNormalizeStack(s, "cursor:" + pName, pUuid, pName,
-                            seenInstanceIds, playerOwnStackables, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                            seenInstanceIds, counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
             if (cursorRes.modified()) {
                 player.setItemOnCursor(cursorRes.stack());
             }
@@ -308,14 +318,10 @@ public final class WorldScanEngine {
         Inventory virtualTop = getVirtualTopInventory(player);
         if (virtualTop != null) {
             inspectInventory(virtualTop, "workbench:" + pName, pUuid, pName, visitedInventories,
-                    seenInstanceIds, playerOwnStackables, dirtyRecordsSink, dupesRemoved, legacyRegistered);
+                    seenInstanceIds, counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy);
         }
 
-        if (globalOnlineStackablesSink != null) {
-            playerOwnStackables.forEach((mat, count) -> globalOnlineStackablesSink.merge(mat, count, Long::sum));
-        }
-
-        return new PlayerHoldingSnapshot(pUuid, pName, playerOwnStackables, System.currentTimeMillis());
+        return new PlayerHoldingSnapshot(pUuid, pName, counts, System.currentTimeMillis());
     }
 
     private Inventory getVirtualTopInventory(Player player) {
@@ -331,26 +337,26 @@ public final class WorldScanEngine {
         };
     }
 
-    private void inspectChunk(
+    private ChunkHoldingSnapshot inspectChunk(
             Chunk chunk,
             Set<Inventory> visitedInventories,
             Set<UUID> seenInstanceIds,
-            Map<Material, Long> worldStackablesSink,
             List<TrackedItemRecord> dirtyRecordsSink,
             long[] dupesRemoved,
-            long[] legacyRegistered
+            boolean treatUntaggedAsLegacy
     ) {
+        Map<Material, Long> counts = new EnumMap<>(Material.class);
+        ChunkKey chunkKey = new ChunkKey(chunk.getWorld().getName(), chunk.getX(), chunk.getZ());
+
         for (BlockState state : chunk.getTileEntities(false)) {
-            if (state instanceof Chest
-                    && state.getBlockData() instanceof org.bukkit.block.data.type.Chest chestData
-                    && chestData.getType() == org.bukkit.block.data.type.Chest.Type.RIGHT) {
-                continue;
-            }
-            if (state instanceof InventoryHolder holder) {
-                String loc = "block:" + state.getWorld().getName()
-                        + "@" + state.getX() + "," + state.getY() + "," + state.getZ();
+            String loc = "block:" + state.getWorld().getName()
+                    + "@" + state.getX() + "," + state.getY() + "," + state.getZ();
+            if (state instanceof Chest chest) {
+                inspectInventory(chest.getBlockInventory(), loc, null, null, visitedInventories,
+                        seenInstanceIds, counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy);
+            } else if (state instanceof InventoryHolder holder) {
                 inspectInventory(holder.getInventory(), loc, null, null, visitedInventories,
-                        seenInstanceIds, worldStackablesSink, dirtyRecordsSink, dupesRemoved, legacyRegistered);
+                        seenInstanceIds, counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy);
             }
         }
 
@@ -364,7 +370,7 @@ public final class WorldScanEngine {
                 ItemStack stack = itemEntity.getItemStack();
                 TransformResult res = tagHandler.transformTree(stack, s ->
                         inspectAndNormalizeStack(s, entLoc, null, null,
-                                seenInstanceIds, worldStackablesSink, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                                seenInstanceIds, counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
                 if (res.modified()) {
                     if (res.stack() == null || res.stack().getType().isAir()) {
                         itemEntity.remove();
@@ -380,7 +386,7 @@ public final class WorldScanEngine {
                 if (!stack.getType().isAir()) {
                     TransformResult res = tagHandler.transformTree(stack, s ->
                             inspectAndNormalizeStack(s, entLoc, null, null,
-                                    seenInstanceIds, worldStackablesSink, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                                    seenInstanceIds, counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
                     if (res.modified()) {
                         frame.setItem(res.stack() == null ? ItemStack.empty() : res.stack());
                     }
@@ -389,14 +395,16 @@ public final class WorldScanEngine {
 
             if (entity instanceof InventoryHolder holder) {
                 inspectInventory(holder.getInventory(), entLoc, null, null, visitedInventories,
-                        seenInstanceIds, worldStackablesSink, dirtyRecordsSink, dupesRemoved, legacyRegistered);
+                        seenInstanceIds, counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy);
             }
 
             if (entity instanceof LivingEntity living && !(entity instanceof AbstractHorse)) {
                 inspectEquipment(living.getEquipment(), entLoc, seenInstanceIds,
-                        worldStackablesSink, dirtyRecordsSink, dupesRemoved, legacyRegistered);
+                        counts, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy);
             }
         }
+
+        return new ChunkHoldingSnapshot(chunkKey, counts, System.currentTimeMillis());
     }
 
     private void inspectInventory(
@@ -406,10 +414,10 @@ public final class WorldScanEngine {
             String ownerName,
             Set<Inventory> visitedInventories,
             Set<UUID> seenInstanceIds,
-            Map<Material, Long> stackableSink,
+            Map<Material, Long> countsSink,
             List<TrackedItemRecord> dirtyRecordsSink,
             long[] dupesRemoved,
-            long[] legacyRegistered
+            boolean treatUntaggedAsLegacy
     ) {
         if (inventory == null || !visitedInventories.add(inventory)) {
             return;
@@ -436,7 +444,7 @@ public final class WorldScanEngine {
             }
             TransformResult res = tagHandler.transformTree(item, s ->
                     inspectAndNormalizeStack(s, holderLabel, ownerUuid, ownerName,
-                            seenInstanceIds, stackableSink, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                            seenInstanceIds, countsSink, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
             if (res.modified()) {
                 inventory.setItem(slot, res.stack());
             }
@@ -447,36 +455,36 @@ public final class WorldScanEngine {
             EntityEquipment equipment,
             String holderLabel,
             Set<UUID> seenInstanceIds,
-            Map<Material, Long> stackableSink,
+            Map<Material, Long> countsSink,
             List<TrackedItemRecord> dirtyRecordsSink,
             long[] dupesRemoved,
-            long[] legacyRegistered
+            boolean treatUntaggedAsLegacy
     ) {
         if (equipment == null) {
             return;
         }
         TransformResult helmet = tagHandler.transformTree(equipment.getHelmet(), s ->
-                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, stackableSink, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, countsSink, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
         if (helmet.modified()) equipment.setHelmet(helmet.stack());
 
         TransformResult chest = tagHandler.transformTree(equipment.getChestplate(), s ->
-                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, stackableSink, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, countsSink, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
         if (chest.modified()) equipment.setChestplate(chest.stack());
 
         TransformResult legs = tagHandler.transformTree(equipment.getLeggings(), s ->
-                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, stackableSink, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, countsSink, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
         if (legs.modified()) equipment.setLeggings(legs.stack());
 
         TransformResult boots = tagHandler.transformTree(equipment.getBoots(), s ->
-                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, stackableSink, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, countsSink, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
         if (boots.modified()) equipment.setBoots(boots.stack());
 
         TransformResult main = tagHandler.transformTree(equipment.getItemInMainHand(), s ->
-                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, stackableSink, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, countsSink, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
         if (main.modified()) equipment.setItemInMainHand(main.stack());
 
         TransformResult off = tagHandler.transformTree(equipment.getItemInOffHand(), s ->
-                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, stackableSink, dirtyRecordsSink, dupesRemoved, legacyRegistered));
+                inspectAndNormalizeStack(s, holderLabel, null, null, seenInstanceIds, countsSink, dirtyRecordsSink, dupesRemoved, treatUntaggedAsLegacy));
         if (off.modified()) equipment.setItemInOffHand(off.stack());
     }
 
@@ -486,10 +494,10 @@ public final class WorldScanEngine {
             UUID ownerUuid,
             String ownerName,
             Set<UUID> seenInstanceIds,
-            Map<Material, Long> stackableSink,
+            Map<Material, Long> countsSink,
             List<TrackedItemRecord> dirtyRecordsSink,
             long[] dupesRemoved,
-            long[] legacyRegistered
+            boolean treatUntaggedAsLegacy
     ) {
         ItemLimitRule rule = manager.getRule(stack.getType());
         if (rule == null) {
@@ -497,8 +505,8 @@ public final class WorldScanEngine {
         }
 
         if (!rule.usesUniqueLedger()) {
-            if (stackableSink != null) {
-                stackableSink.merge(stack.getType(), (long) stack.getAmount(), Long::sum);
+            if (countsSink != null) {
+                countsSink.merge(stack.getType(), (long) stack.getAmount(), Long::sum);
             }
             if (tagHandler.isPendingNew(stack)) {
                 ItemStack updated = rule.tagStackable()
@@ -517,91 +525,147 @@ public final class WorldScanEngine {
             if (!seenInstanceIds.add(id)) {
                 if (manager.settings().antiDupe()) {
                     dupesRemoved[0] += stack.getAmount();
-                    logger.warning("[AntiDupe] Removed duplicate " + stack.getType()
-                            + " UUID=" + id + " at " + holderLabel);
+                    logger.warning("[AntiDupe] Удалён дубликат " + stack.getType()
+                            + " UUID=" + id + " в " + holderLabel);
                     return TransformResult.changed(null);
                 }
+            }
+            if (countsSink != null) {
+                countsSink.merge(stack.getType(), (long) stack.getAmount(), Long::sum);
             }
             ItemOrigin origin = tagHandler.readOrigin(stack);
             AcquisitionSource source = tagHandler.readSource(stack);
             String creator = tagHandler.readCreatorName(stack);
-            manager.registerOrTouchInstance(id, stack.getType(), origin, source, ownerUuid, creator, holderLabel, dirtyRecordsSink);
+            long createdAt = tagHandler.readCreatedAt(stack, System.currentTimeMillis());
+            manager.registerOrTouchInstance(id, stack.getType(), origin, source, ownerUuid, creator, createdAt, holderLabel, dirtyRecordsSink);
             return TransformResult.unchanged(stack);
         }
 
-        ItemOrigin origin = pendingNew ? ItemOrigin.TRACKED : tagHandler.readOrigin(stack);
-        AcquisitionSource source = pendingNew ? tagHandler.readSource(stack) : AcquisitionSource.DISCOVERED;
-        String creator = pendingNew ? tagHandler.readCreatorName(stack) : (ownerName == null ? "legacy" : ownerName);
+        long now = System.currentTimeMillis();
+        ItemOrigin origin;
+        if (pendingNew) {
+            origin = ItemOrigin.TRACKED;
+        } else if (tagHandler.hasAnyTrackingTag(stack)) {
+            origin = tagHandler.readOrigin(stack);
+        } else {
+            origin = (treatUntaggedAsLegacy && !manager.settings().strictLimit())
+                    ? ItemOrigin.LEGACY
+                    : ItemOrigin.TRACKED;
+        }
 
+        AcquisitionSource source = pendingNew ? tagHandler.readSource(stack) : AcquisitionSource.DISCOVERED;
+        String creator = pendingNew ? tagHandler.readCreatorName(stack) : (ownerName == null ? "discovered" : ownerName);
         UUID assignedId = UUID.randomUUID();
         seenInstanceIds.add(assignedId);
-        if (origin == ItemOrigin.LEGACY) {
-            legacyRegistered[0]++;
+        if (countsSink != null) {
+            countsSink.merge(stack.getType(), (long) stack.getAmount(), Long::sum);
         }
-        manager.registerOrTouchInstance(assignedId, stack.getType(), origin, source, ownerUuid, creator, holderLabel, dirtyRecordsSink);
-        ItemStack stamped = tagHandler.stampUniqueInstance(stack.clone(), assignedId, origin, source, creator);
+        manager.registerOrTouchInstance(assignedId, stack.getType(), origin, source, ownerUuid, creator, now, holderLabel, dirtyRecordsSink);
+        ItemStack stamped = tagHandler.stampUniqueInstance(stack.clone(), assignedId, origin, source, creator, now);
         return TransformResult.changed(stamped);
     }
 
-    private long suppressExcessTrackedIfAny() {
+    private record TrimCandidate(
+            Player ownerPlayer,
+            Supplier<ItemStack> getter,
+            Consumer<ItemStack> setter,
+            int priorityTier,
+            long createdAt
+    ) {
+    }
+
+    private long suppressExcessItems() {
         long totalTrimmed = 0L;
+        boolean strict = manager.settings().strictLimit();
+
         for (MaterialQuotaView view : manager.getAllQuotaViews()) {
             ItemLimitRule rule = view.rule();
             long excess = view.effectiveTotal() - rule.limit();
             if (excess <= 0) {
+                manager.clearResolvedExcessLog(rule.material());
                 continue;
             }
+
+            List<TrimCandidate> candidates = collectTrimCandidates(rule, strict);
+            candidates.sort(Comparator
+                    .comparingInt(TrimCandidate::priorityTier)
+                    .thenComparing(Comparator.comparingLong(TrimCandidate::createdAt).reversed()));
+
+            long[] remaining = {excess};
             Set<UUID> retiredIds = new HashSet<>();
-            long removed = removeTrackedInLoadedWorld(rule, excess, retiredIds);
+            Map<Player, Long> removedFromPlayers = new HashMap<>();
+
+            for (TrimCandidate candidate : candidates) {
+                if (remaining[0] <= 0) {
+                    break;
+                }
+                ItemStack current = candidate.getter().get();
+                if (current == null || current.getType().isAir()) {
+                    continue;
+                }
+                long before = remaining[0];
+                TransformResult res = tagHandler.transformTree(current,
+                        s -> trimSingleStack(s, rule, strict, remaining, retiredIds));
+                if (res.modified()) {
+                    candidate.setter().accept(res.stack());
+                    long delta = before - remaining[0];
+                    if (delta > 0 && candidate.ownerPlayer() != null) {
+                        removedFromPlayers.merge(candidate.ownerPlayer(), delta, Long::sum);
+                    }
+                }
+            }
+
+            long suppressed = excess - remaining[0];
             if (!retiredIds.isEmpty()) {
-                manager.retireInstances(retiredIds, "reconcile-excess-suppression");
+                manager.retireInstances(retiredIds, "excess-suppression");
             }
-            totalTrimmed += removed;
-            long unresolved = excess - removed;
-            if (unresolved > 0) {
-                logger.warning("[Reconcile] Excess for " + rule.material()
-                        + " is " + excess + ", suppressed tracked: " + removed
-                        + ". Remaining " + unresolved + " items are protected LEGACY or in offline storage.");
+            totalTrimmed += suppressed;
+
+            for (Map.Entry<Player, Long> entry : removedFromPlayers.entrySet()) {
+                Player p = entry.getKey();
+                if (p.isOnline()) {
+                    messages.send(p, "excess-removed", Map.of(
+                            "item", rule.displayName(),
+                            "material", rule.material().name(),
+                            "limit", Long.toString(rule.limit()),
+                            "removed", Long.toString(entry.getValue())
+                    ));
+                    if (manager.settings().denySoundEnabled()) {
+                        messages.playSound(p, manager.settings().denySound());
+                    }
+                }
             }
+
+            manager.logUnresolvedExcessOnce(rule.material(), excess, suppressed);
         }
+
         if (totalTrimmed > 0) {
             runFullReconcile(false);
         }
         return totalTrimmed;
     }
 
-    private long removeTrackedInLoadedWorld(ItemLimitRule rule, long targetToRemove, Set<UUID> retiredIdsSink) {
-        long[] remaining = {targetToRemove};
+    private List<TrimCandidate> collectTrimCandidates(ItemLimitRule rule, boolean strict) {
+        List<TrimCandidate> list = new ArrayList<>();
         Set<Inventory> visited = Collections.newSetFromMap(new IdentityHashMap<>());
 
         for (Player player : Bukkit.getOnlinePlayers()) {
-            trimInventory(player.getInventory(), rule, remaining, visited, retiredIdsSink);
-            trimInventory(player.getEnderChest(), rule, remaining, visited, retiredIdsSink);
-            if (remaining[0] > 0) {
-                ItemStack cursor = player.getItemOnCursor();
-                TransformResult res = tagHandler.transformTree(cursor, s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-                if (res.modified()) {
-                    player.setItemOnCursor(res.stack());
-                }
-            }
-            if (remaining[0] <= 0) {
-                return targetToRemove;
+            collectFromInventory(player.getInventory(), player, rule, strict, visited, list);
+            collectFromInventory(player.getEnderChest(), player, rule, strict, visited, list);
+            ItemStack cursor = player.getItemOnCursor();
+            if (cursor != null && !cursor.getType().isAir()) {
+                evaluateRootCandidate(cursor, rule, strict).ifPresent(meta ->
+                        list.add(new TrimCandidate(player, player::getItemOnCursor, player::setItemOnCursor, meta[0].intValue(), meta[1])));
             }
         }
 
         for (World world : Bukkit.getWorlds()) {
             for (Chunk chunk : world.getLoadedChunks()) {
                 for (BlockState state : chunk.getTileEntities(false)) {
-                    if (state instanceof Chest
-                            && state.getBlockData() instanceof org.bukkit.block.data.type.Chest chestData
-                            && chestData.getType() == org.bukkit.block.data.type.Chest.Type.RIGHT) {
-                        continue;
-                    }
-                    if (state instanceof InventoryHolder holder) {
-                        trimInventory(holder.getInventory(), rule, remaining, visited, retiredIdsSink);
-                    }
-                    if (remaining[0] <= 0) {
-                        return targetToRemove;
+                    if (state instanceof Chest chest) {
+                        collectFromInventory(chest.getBlockInventory(), null, rule, strict, visited, list);
+                    } else if (state instanceof InventoryHolder holder) {
+                        collectFromInventory(holder.getInventory(), null, rule, strict, visited, list);
                     }
                 }
                 for (Entity entity : chunk.getEntities()) {
@@ -609,86 +673,100 @@ public final class WorldScanEngine {
                         continue;
                     }
                     if (entity instanceof Item itemEntity) {
-                        TransformResult res = tagHandler.transformTree(itemEntity.getItemStack(),
-                                s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-                        if (res.modified()) {
-                            if (res.stack() == null || res.stack().getType().isAir()) {
-                                itemEntity.remove();
-                            } else {
-                                itemEntity.setItemStack(res.stack());
-                            }
-                        }
+                        evaluateRootCandidate(itemEntity.getItemStack(), rule, strict).ifPresent(meta ->
+                                list.add(new TrimCandidate(null, itemEntity::getItemStack, updated -> {
+                                    if (updated == null || updated.getType().isAir()) {
+                                        itemEntity.remove();
+                                    } else {
+                                        itemEntity.setItemStack(updated);
+                                    }
+                                }, meta[0].intValue(), meta[1])));
                     } else if (entity instanceof InventoryHolder holder) {
-                        trimInventory(holder.getInventory(), rule, remaining, visited, retiredIdsSink);
+                        collectFromInventory(holder.getInventory(), null, rule, strict, visited, list);
                     }
                     if (entity instanceof ItemFrame frame && !frame.getItem().getType().isAir()) {
-                        TransformResult res = tagHandler.transformTree(frame.getItem(),
-                                s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-                        if (res.modified()) {
-                            frame.setItem(res.stack() == null ? ItemStack.empty() : res.stack());
-                        }
+                        evaluateRootCandidate(frame.getItem(), rule, strict).ifPresent(meta ->
+                                list.add(new TrimCandidate(null, frame::getItem,
+                                        updated -> frame.setItem(updated == null ? ItemStack.empty() : updated),
+                                        meta[0].intValue(), meta[1])));
                     }
                     if (entity instanceof LivingEntity living && !(entity instanceof AbstractHorse)) {
-                        trimEquipment(living.getEquipment(), rule, remaining, retiredIdsSink);
-                    }
-                    if (remaining[0] <= 0) {
-                        return targetToRemove;
+                        EntityEquipment eq = living.getEquipment();
+                        if (eq != null) {
+                            evaluateRootCandidate(eq.getItemInMainHand(), rule, strict).ifPresent(meta ->
+                                    list.add(new TrimCandidate(null, eq::getItemInMainHand, eq::setItemInMainHand, meta[0].intValue(), meta[1])));
+                            evaluateRootCandidate(eq.getItemInOffHand(), rule, strict).ifPresent(meta ->
+                                    list.add(new TrimCandidate(null, eq::getItemInOffHand, eq::setItemInOffHand, meta[0].intValue(), meta[1])));
+                            evaluateRootCandidate(eq.getHelmet(), rule, strict).ifPresent(meta ->
+                                    list.add(new TrimCandidate(null, eq::getHelmet, eq::setHelmet, meta[0].intValue(), meta[1])));
+                            evaluateRootCandidate(eq.getChestplate(), rule, strict).ifPresent(meta ->
+                                    list.add(new TrimCandidate(null, eq::getChestplate, eq::setChestplate, meta[0].intValue(), meta[1])));
+                            evaluateRootCandidate(eq.getLeggings(), rule, strict).ifPresent(meta ->
+                                    list.add(new TrimCandidate(null, eq::getLeggings, eq::setLeggings, meta[0].intValue(), meta[1])));
+                            evaluateRootCandidate(eq.getBoots(), rule, strict).ifPresent(meta ->
+                                    list.add(new TrimCandidate(null, eq::getBoots, eq::setBoots, meta[0].intValue(), meta[1])));
+                        }
                     }
                 }
             }
         }
-
-        return targetToRemove - remaining[0];
+        return list;
     }
 
-    private void trimInventory(
+    private void collectFromInventory(
             Inventory inv,
+            Player owner,
             ItemLimitRule rule,
-            long[] remaining,
+            boolean strict,
             Set<Inventory> visited,
-            Set<UUID> retiredIdsSink
+            List<TrimCandidate> sink
     ) {
-        if (inv == null || remaining[0] <= 0 || !visited.add(inv)) {
+        if (inv == null || !visited.add(inv)) {
             return;
         }
-        for (int slot = 0; slot < inv.getSize() && remaining[0] > 0; slot++) {
+        for (int slot = 0; slot < inv.getSize(); slot++) {
             ItemStack item = inv.getItem(slot);
             if (item == null || item.getType().isAir()) {
                 continue;
             }
-            TransformResult res = tagHandler.transformTree(item, s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-            if (res.modified()) {
-                inv.setItem(slot, res.stack());
-            }
+            final int targetSlot = slot;
+            evaluateRootCandidate(item, rule, strict).ifPresent(meta ->
+                    sink.add(new TrimCandidate(owner, () -> inv.getItem(targetSlot),
+                            updated -> inv.setItem(targetSlot, updated), meta[0].intValue(), meta[1])));
         }
     }
 
-    private void trimEquipment(
-            EntityEquipment eq,
-            ItemLimitRule rule,
-            long[] remaining,
-            Set<UUID> retiredIdsSink
-    ) {
-        if (eq == null || remaining[0] <= 0) {
-            return;
+    private Optional<Long[]> evaluateRootCandidate(ItemStack root, ItemLimitRule rule, boolean strict) {
+        if (root == null || root.getType().isAir()) {
+            return Optional.empty();
         }
-        TransformResult h = tagHandler.transformTree(eq.getHelmet(), s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-        if (h.modified()) eq.setHelmet(h.stack());
-        TransformResult c = tagHandler.transformTree(eq.getChestplate(), s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-        if (c.modified()) eq.setChestplate(c.stack());
-        TransformResult l = tagHandler.transformTree(eq.getLeggings(), s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-        if (l.modified()) eq.setLeggings(l.stack());
-        TransformResult b = tagHandler.transformTree(eq.getBoots(), s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-        if (b.modified()) eq.setBoots(b.stack());
-        TransformResult m = tagHandler.transformTree(eq.getItemInMainHand(), s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-        if (m.modified()) eq.setItemInMainHand(m.stack());
-        TransformResult o = tagHandler.transformTree(eq.getItemInOffHand(), s -> trimSingleStack(s, rule, remaining, retiredIdsSink));
-        if (o.modified()) eq.setItemInOffHand(o.stack());
+        long[] bestTier = {Integer.MAX_VALUE};
+        long[] newestTimestamp = {0L};
+        tagHandler.transformTree(root, s -> {
+            if (s.getType() == rule.material()) {
+                ItemOrigin origin = tagHandler.readOrigin(s);
+                boolean eligible = strict || origin == ItemOrigin.TRACKED || tagHandler.isStackableTracked(s);
+                if (eligible) {
+                    int tier = (origin == ItemOrigin.TRACKED || !tagHandler.hasAnyTrackingTag(s)) ? 0 : 1;
+                    long ts = tagHandler.readCreatedAt(s, System.currentTimeMillis());
+                    if (tier < bestTier[0] || (tier == bestTier[0] && ts > newestTimestamp[0])) {
+                        bestTier[0] = tier;
+                        newestTimestamp[0] = ts;
+                    }
+                }
+            }
+            return TransformResult.unchanged(s);
+        });
+        if (bestTier[0] == Integer.MAX_VALUE) {
+            return Optional.empty();
+        }
+        return Optional.of(new Long[]{bestTier[0], newestTimestamp[0]});
     }
 
     private TransformResult trimSingleStack(
             ItemStack stack,
             ItemLimitRule rule,
+            boolean strict,
             long[] remaining,
             Set<UUID> retiredIdsSink
     ) {
@@ -697,7 +775,7 @@ public final class WorldScanEngine {
         }
 
         if (rule.usesUniqueLedger()) {
-            if (tagHandler.readOrigin(stack) != ItemOrigin.TRACKED) {
+            if (!strict && tagHandler.readOrigin(stack) != ItemOrigin.TRACKED) {
                 return TransformResult.unchanged(stack);
             }
             tagHandler.readInstanceId(stack).ifPresent(retiredIdsSink::add);
@@ -705,7 +783,7 @@ public final class WorldScanEngine {
             return TransformResult.changed(null);
         }
 
-        if (!tagHandler.isStackableTracked(stack)) {
+        if (!strict && !tagHandler.isStackableTracked(stack)) {
             return TransformResult.unchanged(stack);
         }
         int cut = (int) Math.min(remaining[0], stack.getAmount());

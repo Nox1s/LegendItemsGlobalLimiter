@@ -47,7 +47,7 @@ public final class LegendItemsGlobalLimiter extends JavaPlugin implements Legend
 
         this.limitManager = new GlobalLimitManager(this, settings, tagHandler, storage, initialState);
         this.limitManager.applyConfiguredStalePurge();
-        this.scanEngine = new WorldScanEngine(limitManager, tagHandler, getLogger());
+        this.scanEngine = new WorldScanEngine(limitManager, tagHandler, messageService, getLogger());
 
         registerListenersAndCommands();
         getServer().getServicesManager().register(LegendLimiterApi.class, this, this, ServicePriority.Normal);
@@ -57,7 +57,9 @@ public final class LegendItemsGlobalLimiter extends JavaPlugin implements Legend
         restartBackgroundScanner();
 
         getLogger().info("LegendItemsGlobalLimiter v" + getPluginMeta().getVersion()
-                + " enabled. Active rules: " + settings.rules().size() + ".");
+                + " enabled. Active rules: " + settings.rules().size()
+                + ", enforce-on-admins=" + settings.enforceOnAdmins()
+                + ", strict-limit=" + settings.strictLimit() + ".");
     }
 
     @Override
@@ -69,8 +71,9 @@ public final class LegendItemsGlobalLimiter extends JavaPlugin implements Legend
         getServer().getServicesManager().unregister(LegendLimiterApi.class, this);
         apiInstance = null;
 
-        if (limitManager != null) {
-            limitManager.flushAllToStorage();
+        if (scanEngine != null && limitManager != null) {
+            scanEngine.runFullReconcile(false);
+            limitManager.flushShutdownToStorage();
         }
         if (storage != null) {
             storage.close();
@@ -107,7 +110,7 @@ public final class LegendItemsGlobalLimiter extends JavaPlugin implements Legend
     private void registerListenersAndCommands() {
         var pm = getServer().getPluginManager();
         pm.registerEvents(new ItemCreationListener(this, limitManager, scanEngine, tagHandler, messageService), this);
-        pm.registerEvents(new ItemLifecycleListener(limitManager, scanEngine, tagHandler), this);
+        pm.registerEvents(new ItemLifecycleListener(this, limitManager, scanEngine, tagHandler), this);
 
         PluginCommand cmd = Objects.requireNonNull(getCommand("ligl"), "Command 'ligl' missing in plugin.yml");
         LiglCommand executor = new LiglCommand(this, limitManager, scanEngine, tagHandler, messageService);

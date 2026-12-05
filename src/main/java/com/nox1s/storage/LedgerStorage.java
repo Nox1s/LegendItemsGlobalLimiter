@@ -2,6 +2,8 @@ package com.nox1s.storage;
 
 import com.nox1s.config.MaterialResolver;
 import com.nox1s.model.AcquisitionSource;
+import com.nox1s.model.ChunkHoldingSnapshot;
+import com.nox1s.model.ChunkKey;
 import com.nox1s.model.ItemOrigin;
 import com.nox1s.model.MaterialQuotaView;
 import com.nox1s.model.PlayerHoldingSnapshot;
@@ -38,8 +40,9 @@ public final class LedgerStorage implements AutoCloseable {
     private volatile boolean closed;
 
     public record LoadedDatabaseState(
-            List<TrackedItemRecord> activeInstances,
-            Map<UUID, PlayerHoldingSnapshot> playerHoldings
+            List<TrackedItemRecord> instanceMetadata,
+            Map<UUID, PlayerHoldingSnapshot> offlineHoldings,
+            Map<ChunkKey, ChunkHoldingSnapshot> unloadedChunks
     ) {
     }
 
@@ -64,10 +67,11 @@ public final class LedgerStorage implements AutoCloseable {
                 createSchema(conn);
                 List<TrackedItemRecord> instances = readActiveInstances(conn);
                 Map<UUID, PlayerHoldingSnapshot> holdings = readPlayerHoldings(conn);
-                return new LoadedDatabaseState(instances, holdings);
+                Map<ChunkKey, ChunkHoldingSnapshot> chunks = readUnloadedChunks(conn);
+                return new LoadedDatabaseState(instances, holdings, chunks);
             } catch (SQLException ex) {
                 logger.log(Level.SEVERE, "[SQLite] Failed to initialize database", ex);
-                return new LoadedDatabaseState(List.of(), Map.of());
+                return new LoadedDatabaseState(List.of(), Map.of(), Map.of());
             }
         }, dbExecutor).join();
     }
@@ -156,47 +160,90 @@ public final class LedgerStorage implements AutoCloseable {
         if (closed || snapshot == null) {
             return;
         }
+        dbExecutor.execute(() -> writePlayerHoldingsInternal(snapshot));
+    }
+
+    public void removePlayerHoldingsAsync(UUID playerUuid) {
+        if (closed || playerUuid == null) {
+            return;
+        }
         dbExecutor.execute(() -> {
-            String deleteSql = "DELETE FROM offline_holdings WHERE player_uuid = ?";
-            String insertSql = """
-                    INSERT INTO offline_holdings (player_uuid, player_name, material, amount, updated_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """;
             try {
                 Connection conn = ensureConnection();
-                boolean prevAuto = conn.getAutoCommit();
-                conn.setAutoCommit(false);
-                try {
-                    try (PreparedStatement del = conn.prepareStatement(deleteSql)) {
-                        del.setString(1, snapshot.playerUuid().toString());
-                        del.executeUpdate();
-                    }
-                    if (!snapshot.stackableCounts().isEmpty()) {
-                        try (PreparedStatement ins = conn.prepareStatement(insertSql)) {
-                            for (Map.Entry<Material, Long> entry : snapshot.stackableCounts().entrySet()) {
-                                if (entry.getValue() <= 0) {
-                                    continue;
-                                }
-                                ins.setString(1, snapshot.playerUuid().toString());
-                                ins.setString(2, snapshot.playerName());
-                                ins.setString(3, entry.getKey().name());
-                                ins.setLong(4, entry.getValue());
-                                ins.setLong(5, snapshot.updatedAt());
-                                ins.addBatch();
-                            }
-                            ins.executeBatch();
-                        }
-                    }
-                    conn.commit();
-                } catch (SQLException ex) {
-                    conn.rollback();
-                    throw ex;
-                } finally {
-                    conn.setAutoCommit(prevAuto);
+                try (PreparedStatement ps = conn.prepareStatement("DELETE FROM offline_holdings WHERE player_uuid = ?")) {
+                    ps.setString(1, playerUuid.toString());
+                    ps.executeUpdate();
                 }
             } catch (SQLException ex) {
-                logger.log(Level.SEVERE, "[SQLite] Failed to save player holdings", ex);
+                logger.log(Level.SEVERE, "[SQLite] Failed to remove player holdings", ex);
             }
+        });
+    }
+
+    public void saveChunkHoldingsAsync(ChunkHoldingSnapshot snapshot) {
+        if (closed || snapshot == null) {
+            return;
+        }
+        dbExecutor.execute(() -> writeChunkHoldingsInternal(snapshot));
+    }
+
+    public void removeChunkHoldingsAsync(ChunkKey chunk) {
+        if (closed || chunk == null) {
+            return;
+        }
+        dbExecutor.execute(() -> {
+            String sql = "DELETE FROM unloaded_chunks WHERE world_name = ? AND chunk_x = ? AND chunk_z = ?";
+            try {
+                Connection conn = ensureConnection();
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    ps.setString(1, chunk.worldName());
+                    ps.setInt(2, chunk.x());
+                    ps.setInt(3, chunk.z());
+                    ps.executeUpdate();
+                }
+            } catch (SQLException ex) {
+                logger.log(Level.SEVERE, "[SQLite] Failed to remove loaded chunk cache", ex);
+            }
+        });
+    }
+
+    public void clearAllCachesAsync() {
+        if (closed) {
+            return;
+        }
+        dbExecutor.execute(() -> {
+            try {
+                Connection conn = ensureConnection();
+                try (Statement st = conn.createStatement()) {
+                    st.execute("DELETE FROM offline_holdings");
+                    st.execute("DELETE FROM unloaded_chunks");
+                    st.execute("UPDATE tracked_instances SET retired = 1");
+                }
+            } catch (SQLException ex) {
+                logger.log(Level.SEVERE, "[SQLite] Failed to clear caches", ex);
+            }
+        });
+    }
+
+    public void saveShutdownStateAsync(
+            Collection<PlayerHoldingSnapshot> players,
+            Collection<ChunkHoldingSnapshot> chunks,
+            Collection<MaterialQuotaView> views
+    ) {
+        if (closed) {
+            return;
+        }
+        List<PlayerHoldingSnapshot> pCopy = players == null ? List.of() : List.copyOf(players);
+        List<ChunkHoldingSnapshot> cCopy = chunks == null ? List.of() : List.copyOf(chunks);
+        List<MaterialQuotaView> vCopy = views == null ? List.of() : List.copyOf(views);
+        dbExecutor.execute(() -> {
+            for (PlayerHoldingSnapshot p : pCopy) {
+                writePlayerHoldingsInternal(p);
+            }
+            for (ChunkHoldingSnapshot c : cCopy) {
+                writeChunkHoldingsInternal(c);
+            }
+            writeQuotaSnapshotsInternal(vCopy);
         });
     }
 
@@ -205,40 +252,135 @@ public final class LedgerStorage implements AutoCloseable {
             return;
         }
         List<MaterialQuotaView> copy = List.copyOf(views);
-        dbExecutor.execute(() -> {
-            String sql = """
-                    INSERT INTO item_counts (material, item_count, limit_value, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(material) DO UPDATE SET
-                        item_count = excluded.item_count,
-                        limit_value = excluded.limit_value,
-                        updated_at = excluded.updated_at
-                    """;
-            long now = System.currentTimeMillis();
+        dbExecutor.execute(() -> writeQuotaSnapshotsInternal(copy));
+    }
+
+    private void writePlayerHoldingsInternal(PlayerHoldingSnapshot snapshot) {
+        String deleteSql = "DELETE FROM offline_holdings WHERE player_uuid = ?";
+        String insertSql = """
+                INSERT INTO offline_holdings (player_uuid, player_name, material, amount, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """;
+        try {
+            Connection conn = ensureConnection();
+            boolean prevAuto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
             try {
-                Connection conn = ensureConnection();
-                boolean prevAuto = conn.getAutoCommit();
-                conn.setAutoCommit(false);
-                try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                    for (MaterialQuotaView view : copy) {
-                        ps.setString(1, view.rule().material().name());
-                        ps.setLong(2, Math.max(0L, view.effectiveTotal()));
-                        ps.setLong(3, view.rule().limit());
-                        ps.setLong(4, now);
-                        ps.addBatch();
-                    }
-                    ps.executeBatch();
-                    conn.commit();
-                } catch (SQLException ex) {
-                    conn.rollback();
-                    throw ex;
-                } finally {
-                    conn.setAutoCommit(prevAuto);
+                try (PreparedStatement del = conn.prepareStatement(deleteSql)) {
+                    del.setString(1, snapshot.playerUuid().toString());
+                    del.executeUpdate();
                 }
+                if (!snapshot.counts().isEmpty()) {
+                    try (PreparedStatement ins = conn.prepareStatement(insertSql)) {
+                        for (Map.Entry<Material, Long> entry : snapshot.counts().entrySet()) {
+                            if (entry.getValue() <= 0) {
+                                continue;
+                            }
+                            ins.setString(1, snapshot.playerUuid().toString());
+                            ins.setString(2, snapshot.playerName());
+                            ins.setString(3, entry.getKey().name());
+                            ins.setLong(4, entry.getValue());
+                            ins.setLong(5, snapshot.updatedAt());
+                            ins.addBatch();
+                        }
+                        ins.executeBatch();
+                    }
+                }
+                conn.commit();
             } catch (SQLException ex) {
-                logger.log(Level.SEVERE, "[SQLite] Failed to save quota snapshots", ex);
+                conn.rollback();
+                throw ex;
+            } finally {
+                conn.setAutoCommit(prevAuto);
             }
-        });
+        } catch (SQLException ex) {
+            logger.log(Level.SEVERE, "[SQLite] Failed to save player holdings", ex);
+        }
+    }
+
+    private void writeChunkHoldingsInternal(ChunkHoldingSnapshot snapshot) {
+        String deleteSql = "DELETE FROM unloaded_chunks WHERE world_name = ? AND chunk_x = ? AND chunk_z = ?";
+        String insertSql = """
+                INSERT INTO unloaded_chunks (world_name, chunk_x, chunk_z, material, amount, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """;
+        ChunkKey key = snapshot.chunk();
+        try {
+            Connection conn = ensureConnection();
+            boolean prevAuto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                try (PreparedStatement del = conn.prepareStatement(deleteSql)) {
+                    del.setString(1, key.worldName());
+                    del.setInt(2, key.x());
+                    del.setInt(3, key.z());
+                    del.executeUpdate();
+                }
+                if (!snapshot.counts().isEmpty()) {
+                    try (PreparedStatement ins = conn.prepareStatement(insertSql)) {
+                        for (Map.Entry<Material, Long> entry : snapshot.counts().entrySet()) {
+                            if (entry.getValue() <= 0) {
+                                continue;
+                            }
+                            ins.setString(1, key.worldName());
+                            ins.setInt(2, key.x());
+                            ins.setInt(3, key.z());
+                            ins.setString(4, entry.getKey().name());
+                            ins.setLong(5, entry.getValue());
+                            ins.setLong(6, snapshot.updatedAt());
+                            ins.addBatch();
+                        }
+                        ins.executeBatch();
+                    }
+                }
+                conn.commit();
+            } catch (SQLException ex) {
+                conn.rollback();
+                throw ex;
+            } finally {
+                conn.setAutoCommit(prevAuto);
+            }
+        } catch (SQLException ex) {
+            logger.log(Level.SEVERE, "[SQLite] Failed to save unloaded chunk holdings", ex);
+        }
+    }
+
+    private void writeQuotaSnapshotsInternal(List<MaterialQuotaView> views) {
+        if (views.isEmpty()) {
+            return;
+        }
+        String sql = """
+                INSERT INTO item_counts (material, item_count, limit_value, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(material) DO UPDATE SET
+                    item_count = excluded.item_count,
+                    limit_value = excluded.limit_value,
+                    updated_at = excluded.updated_at
+                """;
+        long now = System.currentTimeMillis();
+        try {
+            Connection conn = ensureConnection();
+            boolean prevAuto = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                for (MaterialQuotaView view : views) {
+                    ps.setString(1, view.rule().material().name());
+                    ps.setLong(2, Math.max(0L, view.effectiveTotal()));
+                    ps.setLong(3, view.rule().limit());
+                    ps.setLong(4, now);
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+                conn.commit();
+            } catch (SQLException ex) {
+                conn.rollback();
+                throw ex;
+            } finally {
+                conn.setAutoCommit(prevAuto);
+            }
+        } catch (SQLException ex) {
+            logger.log(Level.SEVERE, "[SQLite] Failed to save quota snapshots", ex);
+        }
     }
 
     private Connection ensureConnection() throws SQLException {
@@ -279,6 +421,17 @@ public final class LedgerStorage implements AutoCloseable {
                         amount INTEGER NOT NULL CHECK(amount >= 0),
                         updated_at INTEGER NOT NULL,
                         PRIMARY KEY (player_uuid, material)
+                    )
+                    """);
+            st.execute("""
+                    CREATE TABLE IF NOT EXISTS unloaded_chunks (
+                        world_name TEXT NOT NULL,
+                        chunk_x INTEGER NOT NULL,
+                        chunk_z INTEGER NOT NULL,
+                        material TEXT NOT NULL,
+                        amount INTEGER NOT NULL CHECK(amount >= 0),
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (world_name, chunk_x, chunk_z, material)
                     )
                     """);
             st.execute("""
@@ -365,6 +518,37 @@ public final class LedgerStorage implements AutoCloseable {
                     names.getOrDefault(uuid, "unknown"),
                     entry.getValue(),
                     timestamps.getOrDefault(uuid, System.currentTimeMillis())
+            ));
+        }
+        return snapshots;
+    }
+
+    private Map<ChunkKey, ChunkHoldingSnapshot> readUnloadedChunks(Connection conn) throws SQLException {
+        Map<ChunkKey, Map<Material, Long>> groupedCounts = new HashMap<>();
+        Map<ChunkKey, Long> timestamps = new HashMap<>();
+
+        String sql = "SELECT world_name, chunk_x, chunk_z, material, amount, updated_at FROM unloaded_chunks";
+        try (PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                Material mat = MaterialResolver.resolve(rs.getString("material"));
+                long amount = rs.getLong("amount");
+                if (mat == null || amount <= 0) {
+                    continue;
+                }
+                ChunkKey key = new ChunkKey(rs.getString("world_name"), rs.getInt("chunk_x"), rs.getInt("chunk_z"));
+                groupedCounts.computeIfAbsent(key, k -> new EnumMap<>(Material.class)).put(mat, amount);
+                timestamps.merge(key, rs.getLong("updated_at"), Math::max);
+            }
+        }
+
+        Map<ChunkKey, ChunkHoldingSnapshot> snapshots = new HashMap<>();
+        for (Map.Entry<ChunkKey, Map<Material, Long>> entry : groupedCounts.entrySet()) {
+            ChunkKey key = entry.getKey();
+            snapshots.put(key, new ChunkHoldingSnapshot(
+                    key,
+                    entry.getValue(),
+                    timestamps.getOrDefault(key, System.currentTimeMillis())
             ));
         }
         return snapshots;

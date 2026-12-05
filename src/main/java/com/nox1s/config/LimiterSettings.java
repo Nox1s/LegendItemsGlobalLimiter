@@ -3,6 +3,7 @@ package com.nox1s.config;
 import org.bukkit.Material;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.permissions.Permissible;
 
 import java.util.Collections;
 import java.util.EnumMap;
@@ -10,6 +11,8 @@ import java.util.Map;
 import java.util.logging.Logger;
 
 public record LimiterSettings(
+        boolean enforceOnAdmins,
+        boolean strictLimit,
         long cycleIntervalTicks,
         int chunksPerTick,
         boolean antiDupe,
@@ -20,6 +23,8 @@ public record LimiterSettings(
         boolean actionbarEnabled,
         Map<Material, ItemLimitRule> rules
 ) {
+    public static final String BYPASS_PERMISSION = "legenditemsgloballimiter.bypass";
+
     public LimiterSettings {
         cycleIntervalTicks = Math.max(20L, cycleIntervalTicks);
         chunksPerTick = Math.max(1, chunksPerTick);
@@ -32,7 +37,17 @@ public record LimiterSettings(
         rules = Collections.unmodifiableMap(copy);
     }
 
+    public boolean canBypass(Permissible permissible) {
+        if (enforceOnAdmins || permissible == null) {
+            return false;
+        }
+        return permissible.hasPermission(BYPASS_PERMISSION);
+    }
+
     public static LimiterSettings load(FileConfiguration config, Logger logger) {
+        boolean enforceOnAdmins = config.getBoolean("enforcement.enforce-on-admins", true);
+        boolean strictLimit = config.getBoolean("enforcement.strict-limit", true);
+
         long fallbackInterval = config.getLong("scan-interval-ticks", 100L);
         long cycleInterval = Math.max(20L, config.getLong("scanner.cycle-interval-ticks", fallbackInterval));
         int chunksPerTick = Math.max(1, config.getInt("scanner.chunks-per-tick", 25));
@@ -104,6 +119,8 @@ public record LimiterSettings(
         }
 
         return new LimiterSettings(
+                enforceOnAdmins,
+                strictLimit,
                 cycleInterval,
                 chunksPerTick,
                 antiDupe,

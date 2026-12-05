@@ -9,6 +9,7 @@ import com.nox1s.service.GlobalLimitManager;
 import com.nox1s.service.QuotaCalculator;
 import com.nox1s.tag.ItemTagHandler;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -30,13 +31,13 @@ import org.bukkit.inventory.MerchantInventory;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public final class ItemCreationListener implements Listener {
-    public static final String BYPASS_PERMISSION = "legenditemsgloballimiter.bypass";
-
     private final JavaPlugin plugin;
     private final GlobalLimitManager manager;
     private final WorldScanEngine scanner;
@@ -82,7 +83,7 @@ public final class ItemCreationListener implements Listener {
             return;
         }
 
-        if (!player.hasPermission(BYPASS_PERMISSION)) {
+        if (!manager.settings().canBypass(player)) {
             long remaining = manager.getRemainingQuota(rule.material());
             if (remaining <= 0) {
                 event.setCancelled(true);
@@ -142,7 +143,7 @@ public final class ItemCreationListener implements Listener {
             return;
         }
 
-        if (!player.hasPermission(BYPASS_PERMISSION)) {
+        if (!manager.settings().canBypass(player)) {
             int needed = event.isShiftClick()
                     ? calculateSmithingShiftAmount(event) * result.getAmount()
                     : result.getAmount();
@@ -192,35 +193,52 @@ public final class ItemCreationListener implements Listener {
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void onCreativeClone(InventoryCreativeEvent event) {
-        if (!(event.getWhoClicked() instanceof Player player) || event.getClick() != ClickType.CREATIVE) {
+    public void onCreativeInventory(InventoryCreativeEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) {
             return;
         }
-        ItemStack cursor = event.getCursor();
-        if (cursor == null || cursor.getType().isAir()) {
-            return;
-        }
-        ItemLimitRule rule = manager.getRule(cursor.getType());
-        if (rule == null || !rule.controlCreative()) {
-            return;
-        }
-        if (rule.usesUniqueLedger() && tagHandler.readInstanceId(cursor).isPresent() && !event.isShiftClick()) {
-            schedulePlayerVerification(player);
+        Set<Material> trackedMaterials = manager.activeRules().keySet();
+        if (trackedMaterials.isEmpty()) {
             return;
         }
 
-        if (!player.hasPermission(BYPASS_PERMISSION)) {
-            if (!manager.tryReserveForTick(rule.material(), cursor.getAmount())) {
-                event.setCancelled(true);
-                notifyLimitReached(player, rule);
-                return;
+        scanner.refreshPlayerState(player, false);
+
+        ItemStack placed = event.getCursor();
+        ItemStack replaced = event.getSlotType() == InventoryType.SlotType.OUTSIDE ? null : event.getCurrentItem();
+
+        Map<Material, Long> afterCounts = tagHandler.countMaterialsInTree(placed, trackedMaterials);
+        Map<Material, Long> beforeCounts = tagHandler.countMaterialsInTree(replaced, trackedMaterials);
+
+        Set<Material> affected = new HashSet<>(afterCounts.keySet());
+        affected.addAll(beforeCounts.keySet());
+
+        boolean anyPositiveAddition = false;
+        for (Material mat : affected) {
+            ItemLimitRule rule = manager.getRule(mat);
+            if (rule == null || !rule.controlCreative()) {
+                continue;
+            }
+            long delta = afterCounts.getOrDefault(mat, 0L) - beforeCounts.getOrDefault(mat, 0L);
+            if (delta > 0) {
+                anyPositiveAddition = true;
+                if (!manager.settings().canBypass(player) && !manager.tryReserveForTick(mat, (int) delta)) {
+                    event.setCancelled(true);
+                    Bukkit.getScheduler().runTask(plugin, player::updateInventory);
+                    notifyLimitReached(player, rule);
+                    return;
+                }
             }
         }
 
-        if (rule.usesUniqueLedger() || rule.tagStackable()) {
-            event.setCursor(tagHandler.markPendingAcquisition(
-                    cursor.clone(), AcquisitionSource.CREATIVE, player.getName()));
+        if (anyPositiveAddition && placed != null && !placed.getType().isAir()) {
+            ItemLimitRule directRule = manager.getRule(placed.getType());
+            if (directRule != null && (directRule.usesUniqueLedger() || directRule.tagStackable())) {
+                event.setCursor(tagHandler.markPendingAcquisition(
+                        placed.clone(), AcquisitionSource.CREATIVE, player.getName()));
+            }
         }
+
         schedulePlayerVerification(player);
     }
 
@@ -244,7 +262,7 @@ public final class ItemCreationListener implements Listener {
             return;
         }
 
-        if (!player.hasPermission(BYPASS_PERMISSION)) {
+        if (!manager.settings().canBypass(player)) {
             long remaining = manager.getRemainingQuota(rule.material());
             if (remaining < result.getAmount()) {
                 event.setCancelled(true);
@@ -357,7 +375,7 @@ public final class ItemCreationListener implements Listener {
         Bukkit.getScheduler().runTask(plugin, () -> {
             manager.unmarkPlayerVerification(player.getUniqueId());
             if (player.isOnline()) {
-                scanner.scanPlayerNow(player);
+                scanner.refreshPlayerState(player, true);
             }
         });
     }

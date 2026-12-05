@@ -1,13 +1,12 @@
 package com.nox1s.service;
 
 import com.nox1s.config.ItemLimitRule;
-import com.nox1s.model.ItemOrigin;
+import com.nox1s.model.ChunkHoldingSnapshot;
+import com.nox1s.model.ChunkKey;
 import com.nox1s.model.MaterialQuotaView;
 import com.nox1s.model.PlayerHoldingSnapshot;
-import com.nox1s.model.TrackedItemRecord;
 import org.bukkit.Material;
 
-import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -18,47 +17,62 @@ public final class QuotaCalculator {
 
     public static MaterialQuotaView compute(
             ItemLimitRule rule,
-            Collection<TrackedItemRecord> activeRecordsForMaterial,
-            Map<Material, Long> onlineStackableCounts,
-            Map<UUID, PlayerHoldingSnapshot> cachedPlayerHoldings,
-            Set<UUID> currentlyOnlinePlayerIds,
-            Map<Material, Long> loadedWorldStackableCounts,
+            Map<UUID, PlayerHoldingSnapshot> onlinePlayerHoldings,
+            Map<UUID, PlayerHoldingSnapshot> offlinePlayerHoldings,
+            Map<ChunkKey, ChunkHoldingSnapshot> loadedChunkHoldings,
+            Map<ChunkKey, ChunkHoldingSnapshot> unloadedChunkHoldings,
             long pendingReserved
     ) {
-        long safePending = Math.max(0L, pendingReserved);
         Material material = rule.material();
+        long safePending = Math.max(0L, pendingReserved);
 
-        if (rule.usesUniqueLedger()) {
-            long tracked = 0L;
-            long legacy = 0L;
-            if (activeRecordsForMaterial != null) {
-                for (TrackedItemRecord record : activeRecordsForMaterial) {
-                    if (record.origin() == ItemOrigin.TRACKED) {
-                        tracked++;
-                    } else {
-                        legacy++;
-                    }
-                }
+        long online = 0L;
+        Set<UUID> onlineIds = onlinePlayerHoldings == null ? Set.of() : onlinePlayerHoldings.keySet();
+        if (onlinePlayerHoldings != null) {
+            for (PlayerHoldingSnapshot snap : onlinePlayerHoldings.values()) {
+                online += Math.max(0L, snap.countFor(material));
             }
-            long effective = tracked + legacy + safePending;
-            long remaining = Math.max(0L, rule.limit() - effective);
-            return new MaterialQuotaView(rule, tracked, legacy, 0L, 0L, 0L, safePending, effective, remaining);
         }
 
-        long online = Math.max(0L, onlineStackableCounts.getOrDefault(material, 0L));
         long offline = 0L;
-        if (cachedPlayerHoldings != null) {
-            for (Map.Entry<UUID, PlayerHoldingSnapshot> entry : cachedPlayerHoldings.entrySet()) {
-                if (currentlyOnlinePlayerIds == null || !currentlyOnlinePlayerIds.contains(entry.getKey())) {
+        if (offlinePlayerHoldings != null) {
+            for (Map.Entry<UUID, PlayerHoldingSnapshot> entry : offlinePlayerHoldings.entrySet()) {
+                if (!onlineIds.contains(entry.getKey())) {
                     offline += Math.max(0L, entry.getValue().countFor(material));
                 }
             }
         }
-        long world = Math.max(0L, loadedWorldStackableCounts.getOrDefault(material, 0L));
-        long effective = online + offline + world + safePending;
+
+        long loaded = 0L;
+        Set<ChunkKey> loadedKeys = loadedChunkHoldings == null ? Set.of() : loadedChunkHoldings.keySet();
+        if (loadedChunkHoldings != null) {
+            for (ChunkHoldingSnapshot snap : loadedChunkHoldings.values()) {
+                loaded += Math.max(0L, snap.countFor(material));
+            }
+        }
+
+        long unloaded = 0L;
+        if (unloadedChunkHoldings != null) {
+            for (Map.Entry<ChunkKey, ChunkHoldingSnapshot> entry : unloadedChunkHoldings.entrySet()) {
+                if (!loadedKeys.contains(entry.getKey())) {
+                    unloaded += Math.max(0L, entry.getValue().countFor(material));
+                }
+            }
+        }
+
+        long effective = online + offline + loaded + unloaded + safePending;
         long remaining = Math.max(0L, rule.limit() - effective);
 
-        return new MaterialQuotaView(rule, 0L, 0L, online, offline, world, safePending, effective, remaining);
+        return new MaterialQuotaView(
+                rule,
+                online,
+                offline,
+                loaded,
+                unloaded,
+                safePending,
+                effective,
+                remaining
+        );
     }
 
     public static int computeMaxShiftCraftAmount(int[] nonEmptyMatrixStackAmounts, int recipeOutputAmount) {

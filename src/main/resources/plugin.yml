@@ -10,7 +10,7 @@ libraries:
 commands:
   ligl:
     description: Управление глобальными лимитами предметов
-    usage: /ligl <status|reconcile|inspect|ledger|purge-stale|reload>
+    usage: /ligl <status|reconcile|inspect|ledger|purge-stale|clear-cache|reload>
     aliases: [globallimiter, itemlimiter]
     permission: legenditemsgloballimiter.admin
 permissions:
@@ -18,5 +18,5 @@ permissions:
     description: Полный доступ к командам администрирования LegendItemsGlobalLimiter
     default: op
   legenditemsgloballimiter.bypass:
-    description: Обход глобальных ограничений при создании и получении предметов
-    default: op
+    description: Обход ограничений (работает только если enforce-on-admins = false в config.yml)
+    default: false

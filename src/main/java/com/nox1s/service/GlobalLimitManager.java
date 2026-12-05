@@ -3,6 +3,8 @@ package com.nox1s.service;
 import com.nox1s.config.ItemLimitRule;
 import com.nox1s.config.LimiterSettings;
 import com.nox1s.model.AcquisitionSource;
+import com.nox1s.model.ChunkHoldingSnapshot;
+import com.nox1s.model.ChunkKey;
 import com.nox1s.model.ItemOrigin;
 import com.nox1s.model.MaterialQuotaView;
 import com.nox1s.model.PlayerHoldingSnapshot;
@@ -11,7 +13,6 @@ import com.nox1s.storage.LedgerStorage;
 import com.nox1s.tag.ItemTagHandler;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
-import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -22,6 +23,7 @@ import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -36,14 +38,16 @@ public final class GlobalLimitManager {
 
     private LimiterSettings settings;
 
-    private final Map<UUID, TrackedItemRecord> activeLedger = new HashMap<>();
-    private final Map<Material, Map<UUID, TrackedItemRecord>> ledgerByMaterial = new EnumMap<>(Material.class);
+    private final Map<UUID, PlayerHoldingSnapshot> onlinePlayerHoldings = new HashMap<>();
+    private final Map<UUID, PlayerHoldingSnapshot> offlinePlayerHoldings = new HashMap<>();
+    private final Map<ChunkKey, ChunkHoldingSnapshot> loadedChunkHoldings = new HashMap<>();
+    private final Map<ChunkKey, ChunkHoldingSnapshot> unloadedChunkHoldings = new HashMap<>();
 
-    private final Map<Material, Long> onlineStackableCounts = new EnumMap<>(Material.class);
-    private final Map<Material, Long> worldStackableCounts = new EnumMap<>(Material.class);
-    private final Map<UUID, PlayerHoldingSnapshot> playerHoldingsCache = new HashMap<>();
+    private final Map<UUID, TrackedItemRecord> instanceMetadata = new HashMap<>();
+    private final Map<Material, Map<UUID, TrackedItemRecord>> metadataByMaterial = new EnumMap<>(Material.class);
 
     private final Map<Material, Long> pendingTickReservations = new EnumMap<>(Material.class);
+    private final Map<Material, Long> lastLoggedUnresolvedExcess = new EnumMap<>(Material.class);
     private boolean reservationCleanupScheduled;
     private final Set<UUID> pendingPlayerVerifications = new HashSet<>();
 
@@ -60,10 +64,11 @@ public final class GlobalLimitManager {
         this.storage = storage;
 
         if (initialState != null) {
-            for (TrackedItemRecord record : initialState.activeInstances()) {
-                putLedgerInternal(record);
+            for (TrackedItemRecord record : initialState.instanceMetadata()) {
+                putMetadataInternal(record);
             }
-            this.playerHoldingsCache.putAll(initialState.playerHoldings());
+            this.offlinePlayerHoldings.putAll(initialState.offlineHoldings());
+            this.unloadedChunkHoldings.putAll(initialState.unloadedChunks());
         }
     }
 
@@ -73,6 +78,7 @@ public final class GlobalLimitManager {
 
     public void updateSettings(LimiterSettings newSettings) {
         this.settings = newSettings;
+        this.lastLoggedUnresolvedExcess.clear();
         applyConfiguredStalePurge();
     }
 
@@ -85,18 +91,12 @@ public final class GlobalLimitManager {
         if (rule == null) {
             return null;
         }
-        Set<UUID> onlineIds = new HashSet<>();
-        for (Player online : Bukkit.getOnlinePlayers()) {
-            onlineIds.add(online.getUniqueId());
-        }
-        Map<UUID, TrackedItemRecord> matLedger = ledgerByMaterial.get(material);
         return QuotaCalculator.compute(
                 rule,
-                matLedger == null ? List.of() : matLedger.values(),
-                onlineStackableCounts,
-                playerHoldingsCache,
-                onlineIds,
-                worldStackableCounts,
+                onlinePlayerHoldings,
+                offlinePlayerHoldings,
+                loadedChunkHoldings,
+                unloadedChunkHoldings,
                 pendingTickReservations.getOrDefault(material, 0L)
         );
     }
@@ -163,23 +163,24 @@ public final class GlobalLimitManager {
             return stack;
         }
 
+        long now = System.currentTimeMillis();
+        pendingTickReservations.merge(stack.getType(), (long) stack.getAmount(), Long::sum);
+        scheduleReservationClear();
+
         if (rule.usesUniqueLedger()) {
             UUID id = UUID.randomUUID();
-            long now = System.currentTimeMillis();
             TrackedItemRecord record = new TrackedItemRecord(
                     id, stack.getType(), ItemOrigin.TRACKED, source,
                     creatorUuid, creatorName, now, now, holderDescription
             );
-            putLedgerInternal(record);
+            putMetadataInternal(record);
             storage.upsertInstancesAsync(List.of(record));
-            return tagHandler.stampUniqueInstance(stack, id, ItemOrigin.TRACKED, source, creatorName);
+            return tagHandler.stampUniqueInstance(stack, id, ItemOrigin.TRACKED, source, creatorName, now);
         }
 
         if (rule.tagStackable()) {
             tagHandler.markStackableTracked(stack);
         }
-        pendingTickReservations.merge(stack.getType(), (long) stack.getAmount(), Long::sum);
-        scheduleReservationClear();
         return stack;
     }
 
@@ -190,14 +191,15 @@ public final class GlobalLimitManager {
             AcquisitionSource source,
             UUID creatorUuid,
             String creatorName,
+            long createdAt,
             String holderDescription,
             List<TrackedItemRecord> dirtySink
     ) {
         long now = System.currentTimeMillis();
-        TrackedItemRecord existing = activeLedger.get(instanceId);
+        TrackedItemRecord existing = instanceMetadata.get(instanceId);
         if (existing != null) {
             TrackedItemRecord updated = existing.withSeen(now, holderDescription);
-            putLedgerInternal(updated);
+            putMetadataInternal(updated);
             if (dirtySink != null) {
                 dirtySink.add(updated);
             }
@@ -205,9 +207,9 @@ public final class GlobalLimitManager {
         }
         TrackedItemRecord created = new TrackedItemRecord(
                 instanceId, material, origin, source,
-                creatorUuid, creatorName, now, now, holderDescription
+                creatorUuid, creatorName, createdAt > 0 ? createdAt : now, now, holderDescription
         );
-        putLedgerInternal(created);
+        putMetadataInternal(created);
         if (dirtySink != null) {
             dirtySink.add(created);
         } else {
@@ -222,9 +224,9 @@ public final class GlobalLimitManager {
         }
         Set<UUID> actuallyRemoved = new HashSet<>();
         for (UUID id : instanceIds) {
-            TrackedItemRecord removed = activeLedger.remove(id);
+            TrackedItemRecord removed = instanceMetadata.remove(id);
             if (removed != null) {
-                Map<UUID, TrackedItemRecord> matMap = ledgerByMaterial.get(removed.material());
+                Map<UUID, TrackedItemRecord> matMap = metadataByMaterial.get(removed.material());
                 if (matMap != null) {
                     matMap.remove(id);
                 }
@@ -237,18 +239,123 @@ public final class GlobalLimitManager {
         return actuallyRemoved.size();
     }
 
-    public Optional<TrackedItemRecord> findRecord(UUID instanceId) {
-        return Optional.ofNullable(activeLedger.get(instanceId));
+    public void putOnlinePlayerSnapshot(PlayerHoldingSnapshot snapshot) {
+        if (snapshot == null) {
+            return;
+        }
+        onlinePlayerHoldings.put(snapshot.playerUuid(), snapshot);
+        if (offlinePlayerHoldings.remove(snapshot.playerUuid()) != null) {
+            storage.removePlayerHoldingsAsync(snapshot.playerUuid());
+        }
     }
 
-    public List<TrackedItemRecord> getRecordsForMaterial(Material material) {
-        Map<UUID, TrackedItemRecord> map = ledgerByMaterial.get(material);
-        if (map == null || map.isEmpty()) {
-            return List.of();
+    public void onPlayerQuit(PlayerHoldingSnapshot finalSnapshot) {
+        if (finalSnapshot == null) {
+            return;
         }
-        List<TrackedItemRecord> list = new ArrayList<>(map.values());
-        list.sort(Comparator.comparingLong(TrackedItemRecord::lastSeenAt).reversed());
-        return list;
+        onlinePlayerHoldings.remove(finalSnapshot.playerUuid());
+        if (finalSnapshot.counts().isEmpty()) {
+            offlinePlayerHoldings.remove(finalSnapshot.playerUuid());
+            storage.removePlayerHoldingsAsync(finalSnapshot.playerUuid());
+        } else {
+            offlinePlayerHoldings.put(finalSnapshot.playerUuid(), finalSnapshot);
+            storage.savePlayerHoldingsAsync(finalSnapshot);
+        }
+    }
+
+    public void putLoadedChunkSnapshot(ChunkHoldingSnapshot snapshot) {
+        if (snapshot == null) {
+            return;
+        }
+        ChunkKey key = snapshot.chunk();
+        if (snapshot.counts().isEmpty()) {
+            loadedChunkHoldings.remove(key);
+        } else {
+            loadedChunkHoldings.put(key, snapshot);
+        }
+        if (unloadedChunkHoldings.remove(key) != null) {
+            storage.removeChunkHoldingsAsync(key);
+        }
+    }
+
+    public void onChunkUnloaded(ChunkHoldingSnapshot finalSnapshot) {
+        if (finalSnapshot == null) {
+            return;
+        }
+        ChunkKey key = finalSnapshot.chunk();
+        loadedChunkHoldings.remove(key);
+        if (finalSnapshot.counts().isEmpty()) {
+            if (unloadedChunkHoldings.remove(key) != null) {
+                storage.removeChunkHoldingsAsync(key);
+            }
+        } else {
+            unloadedChunkHoldings.put(key, finalSnapshot);
+            storage.saveChunkHoldingsAsync(finalSnapshot);
+        }
+    }
+
+    public void replaceFullScanState(
+            Collection<PlayerHoldingSnapshot> onlineSnapshots,
+            Collection<ChunkHoldingSnapshot> loadedChunks,
+            List<TrackedItemRecord> dirtyMetadata
+    ) {
+        onlinePlayerHoldings.clear();
+        for (PlayerHoldingSnapshot snap : onlineSnapshots) {
+            onlinePlayerHoldings.put(snap.playerUuid(), snap);
+            if (offlinePlayerHoldings.remove(snap.playerUuid()) != null) {
+                storage.removePlayerHoldingsAsync(snap.playerUuid());
+            }
+        }
+
+        loadedChunkHoldings.clear();
+        for (ChunkHoldingSnapshot chunkSnap : loadedChunks) {
+            ChunkKey key = chunkSnap.chunk();
+            if (!chunkSnap.counts().isEmpty()) {
+                loadedChunkHoldings.put(key, chunkSnap);
+            }
+            if (unloadedChunkHoldings.remove(key) != null) {
+                storage.removeChunkHoldingsAsync(key);
+            }
+        }
+
+        if (dirtyMetadata != null && !dirtyMetadata.isEmpty()) {
+            storage.upsertInstancesAsync(dirtyMetadata);
+        }
+        storage.saveQuotaSnapshotsAsync(getAllQuotaViews());
+    }
+
+    public void flushDirtyMetadataAndSnapshots(List<TrackedItemRecord> dirtyMetadata) {
+        if (dirtyMetadata != null && !dirtyMetadata.isEmpty()) {
+            storage.upsertInstancesAsync(dirtyMetadata);
+        }
+        storage.saveQuotaSnapshotsAsync(getAllQuotaViews());
+    }
+
+    public void logUnresolvedExcessOnce(Material material, long excess, long suppressed) {
+        long unresolved = Math.max(0L, excess - suppressed);
+        if (unresolved <= 0) {
+            lastLoggedUnresolvedExcess.remove(material);
+            return;
+        }
+        Long previous = lastLoggedUnresolvedExcess.put(material, unresolved);
+        if (previous == null || previous != unresolved) {
+            plugin.getLogger().warning("[Reconcile] Превышение для " + material
+                    + " составляет " + excess + " шт. (подавлено в онлайне/загруженных чанках: " + suppressed
+                    + " шт.; оставшиеся " + unresolved + " шт. находятся в офлайн-инвентарях или выгруженных чанках).");
+        }
+    }
+
+    public void clearResolvedExcessLog(Material material) {
+        lastLoggedUnresolvedExcess.remove(material);
+    }
+
+    public void clearAllOfflineAndUnloadedCaches() {
+        offlinePlayerHoldings.clear();
+        unloadedChunkHoldings.clear();
+        instanceMetadata.clear();
+        metadataByMaterial.clear();
+        lastLoggedUnresolvedExcess.clear();
+        storage.clearAllCachesAsync();
     }
 
     public int purgeStaleRecords(int olderThanDays) {
@@ -256,58 +363,59 @@ public final class GlobalLimitManager {
             return 0;
         }
         long cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(olderThanDays);
+        int removed = 0;
+
+        Iterator<Map.Entry<UUID, PlayerHoldingSnapshot>> pIt = offlinePlayerHoldings.entrySet().iterator();
+        while (pIt.hasNext()) {
+            Map.Entry<UUID, PlayerHoldingSnapshot> entry = pIt.next();
+            if (entry.getValue().updatedAt() < cutoff) {
+                storage.removePlayerHoldingsAsync(entry.getKey());
+                pIt.remove();
+                removed++;
+            }
+        }
+
+        Iterator<Map.Entry<ChunkKey, ChunkHoldingSnapshot>> cIt = unloadedChunkHoldings.entrySet().iterator();
+        while (cIt.hasNext()) {
+            Map.Entry<ChunkKey, ChunkHoldingSnapshot> entry = cIt.next();
+            if (entry.getValue().updatedAt() < cutoff) {
+                storage.removeChunkHoldingsAsync(entry.getKey());
+                cIt.remove();
+                removed++;
+            }
+        }
+
         Set<UUID> staleIds = new HashSet<>();
-        for (TrackedItemRecord record : activeLedger.values()) {
+        for (TrackedItemRecord record : instanceMetadata.values()) {
             if (record.lastSeenAt() < cutoff) {
                 staleIds.add(record.instanceId());
             }
         }
-        return retireInstances(staleIds, "purge-stale>" + olderThanDays + "d");
+        removed += retireInstances(staleIds, "purge-stale>" + olderThanDays + "d");
+        return removed;
     }
 
     public void applyConfiguredStalePurge() {
         if (settings.staleExpireDays() > 0) {
             int purged = purgeStaleRecords(settings.staleExpireDays());
             if (purged > 0) {
-                plugin.getLogger().info("[Ledger] Purged stale instances: " + purged);
+                plugin.getLogger().info("[Ledger] Purged stale records: " + purged);
             }
         }
     }
 
-    public void updateScanSnapshots(
-            Map<Material, Long> onlineStackables,
-            Map<Material, Long> worldStackables,
-            Collection<PlayerHoldingSnapshot> onlineHoldings,
-            List<TrackedItemRecord> dirtyRecords
-    ) {
-        this.onlineStackableCounts.clear();
-        this.onlineStackableCounts.putAll(onlineStackables);
-
-        this.worldStackableCounts.clear();
-        this.worldStackableCounts.putAll(worldStackables);
-
-        if (onlineHoldings != null) {
-            for (PlayerHoldingSnapshot snapshot : onlineHoldings) {
-                PlayerHoldingSnapshot prev = playerHoldingsCache.put(snapshot.playerUuid(), snapshot);
-                if (prev == null || !prev.stackableCounts().equals(snapshot.stackableCounts())) {
-                    storage.savePlayerHoldingsAsync(snapshot);
-                }
-            }
-        }
-
-        if (dirtyRecords != null && !dirtyRecords.isEmpty()) {
-            storage.upsertInstancesAsync(dirtyRecords);
-        }
-
-        storage.saveQuotaSnapshotsAsync(getAllQuotaViews());
+    public Optional<TrackedItemRecord> findRecord(UUID instanceId) {
+        return Optional.ofNullable(instanceMetadata.get(instanceId));
     }
 
-    public void updateSinglePlayerSnapshot(PlayerHoldingSnapshot snapshot) {
-        if (snapshot == null) {
-            return;
+    public List<TrackedItemRecord> getRecordsForMaterial(Material material) {
+        Map<UUID, TrackedItemRecord> map = metadataByMaterial.get(material);
+        if (map == null || map.isEmpty()) {
+            return List.of();
         }
-        playerHoldingsCache.put(snapshot.playerUuid(), snapshot);
-        storage.savePlayerHoldingsAsync(snapshot);
+        List<TrackedItemRecord> list = new ArrayList<>(map.values());
+        list.sort(Comparator.comparingLong(TrackedItemRecord::lastSeenAt).reversed());
+        return list;
     }
 
     public boolean markPlayerForTickVerification(UUID playerUuid) {
@@ -318,13 +426,19 @@ public final class GlobalLimitManager {
         pendingPlayerVerifications.remove(playerUuid);
     }
 
-    public void flushAllToStorage() {
-        storage.saveQuotaSnapshotsAsync(getAllQuotaViews());
+    public void flushShutdownToStorage() {
+        Map<UUID, PlayerHoldingSnapshot> allPlayers = new HashMap<>(offlinePlayerHoldings);
+        allPlayers.putAll(onlinePlayerHoldings);
+
+        Map<ChunkKey, ChunkHoldingSnapshot> allChunks = new HashMap<>(unloadedChunkHoldings);
+        allChunks.putAll(loadedChunkHoldings);
+
+        storage.saveShutdownStateAsync(allPlayers.values(), allChunks.values(), getAllQuotaViews());
     }
 
-    private void putLedgerInternal(TrackedItemRecord record) {
-        activeLedger.put(record.instanceId(), record);
-        ledgerByMaterial
+    private void putMetadataInternal(TrackedItemRecord record) {
+        instanceMetadata.put(record.instanceId(), record);
+        metadataByMaterial
                 .computeIfAbsent(record.material(), k -> new HashMap<>())
                 .put(record.instanceId(), record);
     }
